@@ -1,0 +1,406 @@
+{% extends "base.html" %}
+
+{% block title %}CPU Monitor - Corewatch{% endblock %}
+{% block page_title %}CPU Monitoring{% endblock %}
+
+{% block content %}
+<div class="row mb-4">
+    <div class="col-md-3">
+        <div class="card metric-card">
+            <div class="card-body text-center">
+                <i class="fas fa-microchip fa-2x mb-2"></i>
+                <div class="metric-value" id="cpu-usage">--</div>
+                <div class="metric-label">Overall Usage</div>
+            </div>
+        </div>
+    </div>
+    <div class="col-md-3">
+        <div class="card metric-card">
+            <div class="card-body text-center">
+                <i class="fas fa-tachometer-alt fa-2x mb-2"></i>
+                <div class="metric-value" id="cpu-freq">--</div>
+                <div class="metric-label">Frequency (MHz)</div>
+            </div>
+        </div>
+    </div>
+    <div class="col-md-3">
+        <div class="card metric-card">
+            <div class="card-body text-center">
+                <i class="fas fa-layer-group fa-2x mb-2"></i>
+                <div class="metric-value" id="cpu-cores">--</div>
+                <div class="metric-label">CPU Cores</div>
+            </div>
+        </div>
+    </div>
+    <div class="col-md-3">
+        <div class="card metric-card">
+            <div class="card-body text-center">
+                <i class="fas fa-thermometer-half fa-2x mb-2"></i>
+                <div class="metric-value" id="cpu-temp">--</div>
+                <div class="metric-label">Temperature</div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="row mb-4">
+    <div class="col-md-8">
+        <div class="card">
+            <div class="card-header">
+                <h5><i class="fas fa-chart-line"></i> CPU Usage History</h5>
+            </div>
+            <div class="card-body">
+                <div class="chart-container" style="height:360px;">
+                    <canvas id="cpuChart"></canvas>
+                </div>
+
+                <!-- Predicted value shown separately -->
+                <div class="mt-3 text-center">
+                    <h5 id="cpu-pred" style="color:#00aaff;">Predicted CPU Usage: --%</h5>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div class="col-md-4">
+        <div class="card">
+            <div class="card-header">
+                <h5><i class="fas fa-list"></i> Per-Core Usage</h5>
+            </div>
+            <div class="card-body" id="per-core-usage" style="max-height: 360px; overflow-y: auto;">
+                <div class="text-muted text-center">Loading...</div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Top 10 Processes Table -->
+<div class="row mb-4">
+    <div class="col-md-12">
+        <div class="card">
+            <div class="card-header">
+                <h5><i class="fas fa-tasks"></i> Top 10 Processes by CPU Usage</h5>
+            </div>
+            <div class="card-body">
+                <table class="table table-striped table-sm">
+                    <thead>
+                        <tr>
+                            <th>Process</th>
+                            <th>CPU %</th>
+                            <th>Memory %</th>
+                        </tr>
+                    </thead>
+                    <tbody id="top-processes-body">
+                        <tr><td colspan="3" class="text-center text-muted">Loading...</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- CPU Info -->
+<div class="row">
+    <div class="col-md-12">
+        <div class="card">
+            <div class="card-header">
+                <h5><i class="fas fa-info-circle"></i> CPU Information</h5>
+            </div>
+            <div class="card-body">
+                <div class="row" id="cpu-info">
+                    <div class="text-muted text-center">Loading CPU information...</div>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="https://cdn.socket.io/3.1.3/socket.io.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+
+<script>
+/* cpu.html — CPU-only version (GPU references removed)
+   - keeps layout/design and socket behavior unchanged
+   - shows predicted CPU value and dashed predicted line on chart
+*/
+
+let cpuChart = null;
+window.cpuChart = null;
+const HISTORY_MAX = 200;
+
+function safeNum(x) {
+    if (x === null || x === undefined) return null;
+    const n = Number(x);
+    return Number.isFinite(n) ? n : null;
+}
+function toPctString(v) {
+    if (v === null || v === undefined) return '--%';
+    const n = Number(v);
+    if (!Number.isFinite(n)) return '--%';
+    const pct = (n >= 0 && n <= 1) ? (n * 100) : n;
+    return pct.toFixed(2) + '%';
+}
+function getProgressClass(value) {
+    if (value < 50) return 'bg-success';
+    if (value < 80) return 'bg-warning';
+    return 'bg-danger';
+}
+
+function initializeCharts() {
+    const ctx = document.getElementById('cpuChart').getContext('2d');
+    window.cpuChart = new Chart(ctx, {
+        type: 'line',
+        data: {
+            labels: [],
+            datasets: [
+                {
+                    label: 'CPU Usage %',
+                    data: [],
+                    borderColor: 'rgb(255, 99, 132)',
+                    backgroundColor: 'rgba(255, 99, 132, 0.08)',
+                    tension: 0.35,
+                    fill: true,
+                    spanGaps: true,
+                    pointRadius: 2
+                },
+                {
+                    label: 'Predicted CPU %',
+                    data: [],
+                    borderColor: 'rgb(0, 170, 255)',
+                    borderDash: [8,4],
+                    tension: 0.2,
+                    pointRadius: 3,
+                    pointStyle: 'rectRot',
+                    backgroundColor: 'transparent',
+                    fill: false,
+                    spanGaps: true
+                }
+            ]
+        },
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            scales: {
+                x: {
+                    type: 'category',
+                    title: {
+                        display: true,
+                        text: 'Time'
+                    },
+                    ticks: {
+                        autoSkip: true,
+                        maxRotation: 0,
+                        minRotation: 0
+                    }
+                },
+                y: {
+                    beginAtZero: true,
+                    max: 100,
+                    title: {
+                        display: true,
+                        text: 'Percentage (%)'
+                    }
+                }
+            },
+            plugins: {
+                legend: { position: 'top' }
+            }
+        }
+    });
+    cpuChart = window.cpuChart;
+}
+
+function _ensurePredHistory(chart) {
+    chart._predHistory = chart._predHistory || [];
+    if (!Array.isArray(chart._predHistory)) chart._predHistory = [];
+    while (chart._predHistory.length > HISTORY_MAX) chart._predHistory.shift();
+    return chart._predHistory;
+}
+
+function updateUI(payload) {
+    const data = payload || {};
+    const info = data.system_info || {};
+
+    // overall usage
+    const rawCpu = info?.cpu?.percent ?? null;
+    const cpuVal = safeNum(rawCpu);
+    document.getElementById('cpu-usage').textContent = (cpuVal === null) ? '--' : (cpuVal.toFixed(1) + '%');
+
+    // frequency & cores
+    const freq = info?.cpu?.frequency?.current ?? info?.cpu?.frequency?.max ?? null;
+    document.getElementById('cpu-freq').textContent = (safeNum(freq) === null) ? '--' : Math.round(Number(freq));
+    document.getElementById('cpu-cores').textContent = info?.cpu?.count ?? '--';
+
+    // temperature — only CPU sensors considered here
+    let cpuTemp = '--';
+    if (info.temperatures) {
+        for (const [k, sensors] of Object.entries(info.temperatures)) {
+            if (Array.isArray(sensors) && sensors.length > 0 && sensors[0].current !== undefined) {
+                cpuTemp = sensors[0].current.toFixed(1) + '°C';
+                break;
+            }
+        }
+    }
+    document.getElementById('cpu-temp').textContent = cpuTemp;
+
+    // per-core
+    const perCoreContainer = document.getElementById('per-core-usage');
+    if (info.cpu && Array.isArray(info.cpu.per_cpu)) {
+        const cores = info.cpu.per_cpu;
+        let html = '';
+        cores.forEach((u, idx) => {
+            const val = safeNum(u) ?? 0;
+            html += `
+                <div class="mb-2">
+                    <div class="d-flex justify-content-between">
+                        <span>Core ${idx}</span>
+                        <span>${val.toFixed(1)}%</span>
+                    </div>
+                    <div class="progress">
+                        <div class="progress-bar ${getProgressClass(val)}" style="width:${Math.max(0, Math.min(100, val))}%"></div>
+                    </div>
+                </div>`;
+        });
+        perCoreContainer.innerHTML = html;
+    } else {
+        perCoreContainer.innerHTML = '<div class="text-muted text-center">No per-core data</div>';
+    }
+
+    // cpu info panel
+    const cpuInfoContainer = document.getElementById('cpu-info');
+    const platformStr = info.system?.platform ?? 'Unknown';
+    const processorStr = info.system?.processor ?? 'Unknown';
+    const arch = info.system?.architecture ?? null;
+    const archStr = Array.isArray(arch) ? arch.join(', ') : (arch || 'Unknown');
+    const boot = info.system?.boot_time ? new Date(info.system.boot_time * 1000).toLocaleString() : 'Unknown';
+
+    cpuInfoContainer.innerHTML = `
+        <div class="col-md-6">
+            <h6>Processor</h6>
+            <p class="text-muted">${processorStr}</p>
+            <h6>Architecture</h6>
+            <p class="text-muted">${archStr}</p>
+        </div>
+        <div class="col-md-6">
+            <h6>Platform</h6>
+            <p class="text-muted">${platformStr}</p>
+            <h6>Boot Time</h6>
+            <p class="text-muted">${boot}</p>
+        </div>`;
+
+    // top processes
+    const procs = data.top_processes || info.cpu?.top_processes || [];
+    const tbody = document.getElementById('top-processes-body');
+    if (Array.isArray(procs) && procs.length > 0) {
+        tbody.innerHTML = procs.slice(0,10).map(p => {
+            const name = p.name || p.cmdline || 'unknown';
+            const cpuP = (p.cpu_percent !== undefined) ? (Number(p.cpu_percent).toFixed(1) + '%') : '--';
+            const memP = (p.memory_percent !== undefined) ? (Number(p.memory_percent).toFixed(1) + '%') : '--';
+            return `<tr><td>${name}</td><td>${cpuP}</td><td>${memP}</td></tr>`;
+        }).join('');
+    } else {
+        tbody.innerHTML = '<tr><td colspan="3" class="text-center text-muted">No active processes</td></tr>';
+    }
+
+    // Chart update: history (expecting data.history.cpu array of {timestamp,value})
+    if (window.cpuChart && data.history && Array.isArray(data.history.cpu)) {
+        const history = data.history.cpu;
+        const labels = history.map(h => {
+            try { return new Date(h.timestamp).toLocaleTimeString(); } catch { return ''; }
+        });
+        const values = history.map(h => safeNum(h.value) ?? 0);
+        window.cpuChart.data.labels = labels;
+        window.cpuChart.data.datasets[0].data = values;
+    }
+
+    // predicted CPU only
+   const preds = data.predictions || {};
+let rawCpuPred = (
+    preds.cpu_predicted ?? 
+    preds.cpu ?? 
+    preds.cpu_prediction ?? 
+    null
+);
+
+// Fallback: take last predicted chart point if none in predictions
+if (rawCpuPred === null && data.history && Array.isArray(data.history.cpu)) {
+    // check if app.py sends predicted points separately (e.g., data.history.predicted_cpu)
+    if (data.history.predicted_cpu && data.history.predicted_cpu.length > 0) {
+        const lastPred = data.history.predicted_cpu[data.history.predicted_cpu.length - 1];
+        if (typeof lastPred.value !== "undefined") rawCpuPred = lastPred.value;
+    }
+    // or use last non-null value from chart
+    else if (window.cpuChart && window.cpuChart.data.datasets[1]?.data.length > 0) {
+        const series = window.cpuChart.data.datasets[1].data;
+        const lastVal = series.slice().reverse().find(v => v !== null && !isNaN(v));
+        if (lastVal !== undefined) rawCpuPred = lastVal;
+    }
+}
+
+const cpuPredValue = safeNum(rawCpuPred);
+
+// display value in text
+document.getElementById('cpu-pred').innerText =
+    (cpuPredValue === null)
+        ? 'Predicted CPU Usage: --%'
+        : ('Predicted CPU Usage: ' + toPctString(cpuPredValue));
+    document.getElementById('cpu-pred').innerText = (cpuPredValue === null) ? 'Predicted CPU Usage: --%' : ('Predicted CPU Usage: ' + toPctString(cpuPredValue));
+
+    // update predicted dataset: align last predicted value with last label
+    if (window.cpuChart) {
+        const chart = window.cpuChart;
+        const predBuf = _ensurePredHistory(chart);
+        let newPredPct = null;
+        if (cpuPredValue !== null) {
+            let n = Number(cpuPredValue);
+            if (n >= 0 && n <= 1) n = n * 100;
+            newPredPct = Math.max(0, Math.min(100, n));
+        }
+        predBuf.push(newPredPct);
+        if (predBuf.length > HISTORY_MAX) predBuf.shift();
+
+        const L = (chart.data.labels || []).length;
+        const pad = Math.max(0, L - predBuf.length);
+        const aligned = (new Array(pad).fill(null)).concat(predBuf).slice(-L);
+
+        if (!chart.data.datasets[1]) {
+            chart.data.datasets[1] = {
+                label: 'Predicted CPU %',
+                data: aligned,
+                borderColor: 'rgb(0, 170, 255)',
+                borderDash: [8,4],
+                tension: 0.2,
+                pointRadius: 3,
+                pointStyle: 'rectRot',
+                backgroundColor: 'transparent',
+                fill: false,
+                spanGaps: true
+            };
+        } else {
+            chart.data.datasets[1].data = aligned;
+        }
+        chart.update('none');
+    }
+}
+
+document.addEventListener('DOMContentLoaded', function() {
+    initializeCharts();
+
+    if (typeof io === 'function') {
+        window.socket = io();
+        window.socket.on('connect', () => console.debug('Socket connected'));
+        window.socket.on('disconnect', () => console.debug('Socket disconnected'));
+        window.socket.on('system_update', (payload) => {
+            try { updateUI(payload || {}); } catch (err) { console.error('Error updating UI:', err); }
+        });
+    } else {
+        console.warn('Socket.IO client not found. Real-time updates disabled.');
+    }
+
+    // warm-up
+    updateUI({});
+});
+</script>
+{% endblock %}

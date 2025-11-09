@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Scientific Workload Predictor</title>
+    <!-- Load Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Use Inter font -->
+    <style>
+        body { font-family: 'Inter', sans-serif; background-color: #f7f9fb; }
+        .loading-dot {
+            animation: bounce 1.2s infinite ease-in-out both;
+        }
+        .loading-dot:nth-child(1) { animation-delay: -0.32s; }
+        .loading-dot:nth-child(2) { animation-delay: -0.16s; }
+        @keyframes bounce {
+            0%, 80%, 100% { transform: scale(0); }
+            40% { transform: scale(1.0); }
+        }
+    </style>
+</head>
+<body class="p-4 sm:p-8 min-h-screen">
+
+    <div class="max-w-4xl mx-auto bg-white shadow-2xl rounded-xl p-6 md:p-10 border border-gray-100">
+        <header class="text-center mb-8">
+            <h1 class="text-3xl font-extrabold text-blue-800">HPC Workload Analyst</h1>
+            <p class="text-gray-500 mt-1">Simulated resource usage prediction and optimization powered by Gemini.</p>
+        </header>
+
+        <!-- Input Section -->
+        <section class="mb-8">
+            <label for="workloadDescription" class="block text-lg font-semibold text-gray-700 mb-2">1. Describe the Workload or Simulation</label>
+            <textarea id="workloadDescription" rows="5" class="w-full p-4 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500 transition duration-150 shadow-inner" placeholder="E.g., 'A Monte Carlo simulation of fluid dynamics with 10^7 particles, primarily involving floating-point math and minimal I/O.'"></textarea>
+            
+            <div class="mt-4">
+                <label for="workloadFile" class="block text-lg font-semibold text-gray-700 mb-2">2. Upload Supporting File (Optional)</label>
+                <input type="file" id="workloadFile" class="block w-full text-sm text-gray-500 file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100 transition duration-150"/>
+                <p id="fileHelp" class="text-xs text-gray-400 mt-1">The file content will be read and passed to the model for multimodal context.</p>
+            </div>
+
+            <button onclick="startAnalysis()" id="analyzeBtn" class="mt-6 w-full py-3 px-6 bg-blue-600 text-white font-bold rounded-xl shadow-lg hover:bg-blue-700 transition duration-300 flex items-center justify-center">
+                <span id="buttonText">Analyze Workload</span>
+                <div id="loadingIndicator" class="hidden flex space-x-2">
+                    <div class="loading-dot w-2 h-2 bg-white rounded-full"></div>
+                    <div class="loading-dot w-2 h-2 bg-white rounded-full"></div>
+                    <div class="loading-dot w-2 h-2 bg-white rounded-full"></div>
+                </div>
+            </button>
+            <div id="errorBox" class="hidden mt-4 p-3 bg-red-100 border border-red-400 text-red-700 rounded-lg font-medium"></div>
+        </section>
+
+        <!-- Output Section -->
+        <section id="resultSection" class="hidden pt-6 border-t-2 border-gray-200">
+            <h2 class="text-2xl font-bold text-gray-800 mb-6">Analysis Results</h2>
+            
+            <!-- Predicted Usage (Grid) -->
+            <div class="bg-gray-50 p-4 rounded-xl mb-6 shadow-md">
+                <h3 class="text-xl font-semibold text-gray-700 mb-3 border-b pb-2">Predicted Resource Usage</h3>
+                <div class="grid grid-cols-1 md:grid-cols-3 gap-4 text-center">
+                    <div class="p-3 bg-white rounded-lg border">
+                        <p class="text-3xl font-extrabold text-green-600" id="cpuUsage">--</p>
+                        <p class="text-sm text-gray-500">CPU Usage</p>
+                    </div>
+                    <div class="p-3 bg-white rounded-lg border">
+                        <p class="text-3xl font-extrabold text-purple-600" id="gpuUsage">--</p>
+                        <p class="text-sm text-gray-500">GPU Usage</p>
+                    </div>
+                    <div class="p-3 bg-white rounded-lg border">
+                        <p class="text-3xl font-extrabold text-blue-600" id="memoryUsage">--</p>
+                        <p class="text-sm text-gray-500">Estimated Memory</p>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Queue & Processing Method -->
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-6 mb-6">
+                <div class="bg-white p-5 rounded-xl border border-gray-200 shadow-md">
+                    <h3 class="text-xl font-semibold text-gray-700 mb-3 flex items-center"><svg class="w-5 h-5 mr-2 text-yellow-600" fill="currentColor" viewBox="0 0 20 20"><path d="M10 2a8 8 0 100 16 8 8 0 000-16zM5.27 7.27a.75.75 0 011.06 0L10 10.94l3.67-3.67a.75.75 0 111.06 1.06l-4.25 4.25a.75.75 0 01-1.06 0L5.27 8.33a.75.75 0 010-1.06z" clip-rule="evenodd"></path></svg> Workload Queue Analysis</h3>
+                    <p id="queueAnalysis" class="text-gray-600 leading-relaxed">--</p>
+                </div>
+                <div class="bg-white p-5 rounded-xl border border-gray-200 shadow-md">
+                    <h3 class="text-xl font-semibold text-gray-700 mb-3 flex items-center"><svg class="w-5 h-5 mr-2 text-red-600" fill="currentColor" viewBox="0 0 20 20"><path d="M10 1a9 9 0 00-9 9 9 9 0 009 9 9 9 0 009-9 9 9 0 00-9-9zm0 16a7 7 0 110-14 7 7 0 010 14zm.75-10.25a.75.75 0 00-1.5 0v5.5a.75.75 0 001.5 0v-5.5zM10 12.5a.75.75 0 100 1.5.75.75 0 000-1.5z"></path></svg> Recommended Processing Method</h3>
+                    <p id="processingMethod" class="text-gray-600 leading-relaxed">--</p>
+                </div>
+            </div>
+            
+            <!-- Optimization Recommendations (List) -->
+            <div class="bg-blue-50 p-5 rounded-xl shadow-md border border-blue-200">
+                <h3 class="text-xl font-semibold text-blue-800 mb-3 flex items-center"><svg class="w-5 h-5 mr-2 text-blue-600" fill="currentColor" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm-1-7H5a1 1 0 110-2h4V5a1 1 0 112 0v4h4a1 1 0 110 2h-4v4a1 1 0 11-2 0v-4z" clip-rule="evenodd"></path></svg> Optimization Recommendations</h3>
+                <ul id="optimizationList" class="list-disc ml-5 space-y-2 text-gray-600">
+                    <!-- Recommendations will be inserted here -->
+                </ul>
+            </div>
+        </section>
+
+    </div>
+
+    <script>
+        // --- Gemini API Setup ---
+        const apiKey = ""; // API key is provided by the canvas environment
+        const modelName = "gemini-2.5-flash-preview-09-2025";
+        const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`;
+
+        // --- UI Element References ---
+        const workloadDescription = document.getElementById('workloadDescription');
+        const workloadFile = document.getElementById('workloadFile');
+        const analyzeBtn = document.getElementById('analyzeBtn');
+        const loadingIndicator = document.getElementById('loadingIndicator');
+        const buttonText = document.getElementById('buttonText');
+        const resultSection = document.getElementById('resultSection');
+        const errorBox = document.getElementById('errorBox');
+        
+        // Output element references
+        const cpuUsage = document.getElementById('cpuUsage');
+        const gpuUsage = document.getElementById('gpuUsage');
+        const memoryUsage = document.getElementById('memoryUsage');
+        const queueAnalysis = document.getElementById('queueAnalysis');
+        const processingMethod = document.getElementById('processingMethod');
+        const optimizationList = document.getElementById('optimizationList');
+
+        /**
+         * Converts a File object to a base64 encoded string.
+         * @param {File} file The file to convert.
+         * @returns {Promise<string>} Base64 data string.
+         */
+        function convertToBase64(file) {
+            return new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onload = () => resolve(reader.result.split(',')[1]);
+                reader.onerror = error => reject(error);
+                reader.readAsDataURL(file);
+            });
+        }
+
+        /**
+         * The core logic to call the Gemini API with exponential backoff.
+         */
+        async function callGeminiAPI(payload, maxRetries = 5) {
+            for (let attempt = 0; attempt < maxRetries; attempt++) {
+                try {
+                    const response = await fetch(apiUrl, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload)
+                    });
+
+                    if (response.status === 429 && attempt < maxRetries - 1) {
+                        const delay = Math.pow(2, attempt) * 1000;
+                        console.warn(`Rate limit hit. Retrying in ${delay / 1000}s...`);
+                        await new Promise(resolve => setTimeout(resolve, delay));
+                        continue;
+                    }
+
+                    if (!response.ok) {
+                         const errorBody = await response.text();
+                         throw new Error(`API call failed with status ${response.status}: ${errorBody}`);
+                    }
+
+                    return response.json();
+
+                } catch (error) {
+                    console.error("Fetch error:", error);
+                    if (attempt === maxRetries - 1) throw error; // Rethrow on last attempt
+                    const delay = Math.pow(2, attempt) * 1000;
+                    console.warn(`Attempt ${attempt + 1} failed. Retrying in ${delay / 1000}s...`);
+                    await new Promise(resolve => setTimeout(resolve, delay));
+                }
+            }
+        }
+
+        /**
+         * Orchestrates the analysis process.
+         */
+        async function startAnalysis() {
+            const descriptionText = workloadDescription.value.trim();
+            const file = workloadFile.files[0];
+
+            if (!descriptionText && !file) {
+                displayError("Please provide a workload description or upload a file to analyze.");
+                return;
+            }
+
+            // --- UI State: Loading ---
+            analyzeBtn.disabled = true;
+            buttonText.classList.add('hidden');
+            loadingIndicator.classList.remove('hidden');
+            errorBox.classList.add('hidden');
+            resultSection.classList.add('hidden');
+
+            try {
+                const parts = [];
+                const systemPrompt = `You are a highly specialized High-Performance Computing (HPC) Workload Analyst. Your task is to analyze the provided scientific workload description and/or file content and predict its resource characteristics and recommend optimization.
+                
+                Analyze the task for:
+                1. Compute nature (CPU vs. GPU bound, memory needs).
+                2. Queue characteristics (I/O heavy leads to different queue behavior than compute-heavy).
+                3. Optimal processing method (e.g., MPI Cluster, CUDA GPU, Single-node).
+                4. Specific optimization steps (e.g., cache blocking, vectorization, I/O batching).
+
+                Respond ONLY with a single JSON object that strictly adheres to the provided schema. Do not include any introductory or concluding text outside the JSON.`;
+
+                // 1. Add description text
+                parts.push({ text: descriptionText });
+
+                // 2. Add file content if present (multimodal analysis)
+                if (file) {
+                    const base64Data = await convertToBase64(file);
+                    parts.push({
+                        inlineData: {
+                            mimeType: file.type,
+                            data: base64Data
+                        }
+                    });
+                }
+
+                // --- JSON Schema for Structured Output ---
+                const responseSchema = {
+                    type: "OBJECT",
+                    properties: {
+                        "prediction": {
+                            "type": "OBJECT",
+                            "description": "Predicted resource usage.",
+                            "properties": {
+                                "cpu_usage_percent": { "type": "STRING", "description": "e.g., '75-90% (Moderate)'" },
+                                "gpu_usage_percent": { "type": "STRING", "description": "e.g., '30-45% (Low)'" },
+                                "memory_gb": { "type": "STRING", "description": "e.g., '128 GB (High)'" }
+                            },
+                            "propertyOrdering": ["cpu_usage_percent", "gpu_usage_percent", "memory_gb"]
+                        },
+                        "queue": {
+                            "type": "STRING",
+                            "description": "Analysis of typical workload queue status (e.g., 'I/O Bound - Short Queue, High Latency' or 'Compute Bound - Long Queue, Low Latency')"
+                        },
+                        "processing": {
+                            "type": "STRING",
+                            "description": "Recommended processing method (e.g., 'Distributed CPU cluster (MPI)' or 'Single-node, multi-threaded CPU' or 'Massive Parallel GPU (CUDA)')"
+                        },
+                        "optimization": {
+                            "type": "ARRAY",
+                            "items": { "type": "STRING" },
+                            "description": "3-5 key optimization recommendations for the workload."
+                        }
+                    },
+                    "required": ["prediction", "queue", "processing", "optimization"]
+                };
+
+                const payload = {
+                    contents: [{ role: "user", parts: parts }],
+                    systemInstruction: { parts: [{ text: systemPrompt }] },
+                    generationConfig: {
+                        responseMimeType: "application/json",
+                        responseSchema: responseSchema
+                    }
+                };
+
+                const response = await callGeminiAPI(payload);
+                
+                const jsonText = response.candidates?.[0]?.content?.parts?.[0]?.text;
+                if (!jsonText) {
+                    throw new Error("Analysis failed: Model returned an empty or malformed response.");
+                }
+
+                const analysisData = JSON.parse(jsonText);
+                displayResults(analysisData);
+
+            } catch (error) {
+                console.error("Error during analysis:", error);
+                displayError("Failed to perform analysis. Please check the console for details.");
+            } finally {
+                // --- UI State: Done ---
+                analyzeBtn.disabled = false;
+                buttonText.classList.remove('hidden');
+                loadingIndicator.classList.add('hidden');
+            }
+        }
+
+        function displayError(message) {
+            errorBox.textContent = message;
+            errorBox.classList.remove('hidden');
+            resultSection.classList.add('hidden');
+        }
+
+        function displayResults(data) {
+            const { prediction, queue, processing, optimization } = data;
+
+            // 1. Update Resource Usage
+            cpuUsage.textContent = prediction.cpu_usage_percent || '--';
+            gpuUsage.textContent = prediction.gpu_usage_percent || '--';
+            memoryUsage.textContent = prediction.memory_gb || '--';
+
+            // 2. Update Queue & Processing
+            queueAnalysis.textContent = queue || 'N/A';
+            processingMethod.textContent = processing || 'N/A';
+
+            // 3. Update Optimizations
+            optimizationList.innerHTML = '';
+            if (Array.isArray(optimization) && optimization.length > 0) {
+                optimization.forEach(rec => {
+                    const li = document.createElement('li');
+                    li.className = 'text-gray-700';
+                    li.textContent = rec;
+                    optimizationList.appendChild(li);
+                });
+            } else {
+                optimizationList.innerHTML = '<li class="text-gray-500">No specific recommendations provided.</li>';
+            }
+
+            resultSection.classList.remove('hidden');
+            window.scrollTo({ top: resultSection.offsetTop, behavior: 'smooth' });
+        }
+    </script>
+</body>
+</html>

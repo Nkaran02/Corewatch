@@ -1,0 +1,294 @@
+{% extends "base.html" %}
+
+{% block title %}GPU Monitor - Corewatch{% endblock %}
+{% block page_title %}GPU Monitoring{% endblock %}
+
+{% block content %}
+<div class="row mb-4" id="gpu-metrics">
+    <div class="col-md-12">
+        <div class="alert alert-info" role="alert">
+            <i class="fas fa-info-circle"></i> GPU monitoring requires NVIDIA GPU with nvidia-smi installed.
+        </div>
+    </div>
+</div>
+
+<div class="row mb-4">
+    <div class="col-md-8">
+        <div class="card">
+            <div class="card-header">
+                <h5><i class="fas fa-chart-line"></i> GPU Utilization History</h5>
+            </div>
+            <div class="card-body">
+                <div class="chart-container" style="height:360px;">
+                    <canvas id="gpuChart"></canvas>
+                </div>
+
+                <!-- Predicted GPU Usage -->
+                <div class="mt-3 text-center">
+                    <h5 id="gpu-pred" style="color:#ff8800;">Predicted GPU Usage: --%</h5>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div class="col-md-4">
+        <div class="card">
+            <div class="card-header">
+                <h5><i class="fas fa-memory"></i> GPU Memory Usage</h5>
+            </div>
+            <div class="card-body" id="gpu-memory-container">
+                <div class="text-muted text-center">No GPU detected</div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="row">
+    <div class="col-md-12">
+        <div class="card">
+            <div class="card-header">
+                <h5><i class="fas fa-tv"></i> GPU Details</h5>
+            </div>
+            <div class="card-body" id="gpu-details">
+                <div class="text-muted text-center">Loading GPU information...</div>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="https://cdn.socket.io/3.1.3/socket.io.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+
+<script>
+let gpuChart;
+let predHistory = [];
+
+function safeNum(x) {
+    if (x === null || x === undefined) return null;
+    const n = Number(x);
+    return Number.isFinite(n) ? n : null;
+}
+
+function pctString(v) {
+    if (v === null || v === undefined) return '--%';
+    let n = Number(v);
+    if (n >= 0 && n <= 1) n = n * 100;
+    return n.toFixed(2) + '%';
+}
+
+function getProgressClass(v) {
+    if (v < 50) return 'bg-success';
+    if (v < 80) return 'bg-warning';
+    return 'bg-danger';
+}
+
+function initializeCharts() {
+    const ctx = document.getElementById('gpuChart').getContext('2d');
+    gpuChart = new Chart(ctx, {
+        type: 'line',
+        data: {
+            labels: [],
+            datasets: []
+        },
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            scales: {
+                x: {
+                    // labels are formatted time strings (toLocaleTimeString)
+                    type: 'category',
+                    title: {
+                        display: true,
+                        text: 'Time'
+                    },
+                    ticks: {
+                        autoSkip: true,
+                        maxRotation: 0,
+                        minRotation: 0
+                    }
+                },
+                y: {
+                    beginAtZero: true,
+                    max: 100,
+                    title: {
+                        display: true,
+                        text: 'Percentage (%)'
+                    }
+                }
+            },
+            plugins: {
+                legend: { position: 'top' }
+            }
+        }
+    });
+}
+
+function updateGpuData(data) {
+    const info = data.system_info;
+    const preds = data.predictions || {};
+
+    const rawGpuPred = preds.gpu_predicted ?? preds.gpu ?? preds.gpu_prediction ?? null;
+    const gpuPredVal = safeNum(rawGpuPred);
+
+    // Display predicted GPU usage
+    document.getElementById('gpu-pred').innerText = (gpuPredVal === null)
+        ? 'Predicted GPU Usage: --%'
+        : 'Predicted GPU Usage: ' + pctString(gpuPredVal);
+
+    // GPU metrics cards
+    const metricsContainer = document.getElementById('gpu-metrics');
+    if (info.gpu && info.gpu.length > 0) {
+        let html = '';
+        info.gpu.forEach(gpu => {
+            const utilization = gpu.utilization ?? 0;
+            const memUsed = gpu.memory_used ?? 0;
+            const memTotal = gpu.memory_total ?? 1;
+            const memPct = (memUsed / memTotal) * 100;
+            html += `
+                <div class="col-md-3 mb-3">
+                    <div class="card metric-card">
+                        <div class="card-body text-center">
+                            <i class="fas fa-tv fa-2x mb-2"></i>
+                            <div class="metric-value">${utilization.toFixed(1)}%</div>
+                            <div class="metric-label">GPU ${gpu.id} Usage</div>
+                        </div>
+                    </div>
+                </div>
+                <div class="col-md-3 mb-3">
+                    <div class="card metric-card">
+                        <div class="card-body text-center">
+                            <i class="fas fa-memory fa-2x mb-2"></i>
+                            <div class="metric-value">${memPct.toFixed(1)}%</div>
+                            <div class="metric-label">GPU ${gpu.id} Memory</div>
+                        </div>
+                    </div>
+                </div>
+                <div class="col-md-3 mb-3">
+                    <div class="card metric-card">
+                        <div class="card-body text-center">
+                            <i class="fas fa-thermometer-half fa-2x mb-2"></i>
+                            <div class="metric-value">${gpu.temperature.toFixed(1)}°C</div>
+                            <div class="metric-label">GPU ${gpu.id} Temp</div>
+                        </div>
+                    </div>
+                </div>`;
+        });
+        metricsContainer.innerHTML = html;
+    } else {
+        metricsContainer.innerHTML = `
+            <div class="col-md-12">
+                <div class="alert alert-warning" role="alert">
+                    <i class="fas fa-exclamation-triangle"></i> No compatible GPU detected or nvidia-smi not available.
+                </div>
+            </div>`;
+    }
+
+    // GPU memory usage
+    const memoryContainer = document.getElementById('gpu-memory-container');
+    if (info.gpu && info.gpu.length > 0) {
+        let memHtml = '';
+        info.gpu.forEach(gpu => {
+            const memUsed = gpu.memory_used ?? 0;
+            const memTotal = gpu.memory_total ?? 1;
+            const memPct = (memUsed / memTotal) * 100;
+            memHtml += `
+                <div class="mb-3">
+                    <div class="d-flex justify-content-between">
+                        <span>GPU ${gpu.id}</span>
+                        <span>${memUsed.toFixed(0)}MB / ${memTotal.toFixed(0)}MB</span>
+                    </div>
+                    <div class="progress">
+                        <div class="progress-bar ${getProgressClass(memPct)}" style="width:${memPct}%"></div>
+                    </div>
+                </div>`;
+        });
+        memoryContainer.innerHTML = memHtml;
+    } else {
+        memoryContainer.innerHTML = '<div class="text-muted text-center">No GPU detected</div>';
+    }
+
+    // GPU details
+    const detailsContainer = document.getElementById('gpu-details');
+    if (info.gpu && info.gpu.length > 0) {
+        let detHtml = '<div class="row">';
+        info.gpu.forEach(gpu => {
+            detHtml += `
+                <div class="col-md-6 mb-3">
+                    <div class="card">
+                        <div class="card-header"><h6>GPU ${gpu.id}</h6></div>
+                        <div class="card-body">
+                            <p><strong>Utilization:</strong> ${gpu.utilization.toFixed(1)}%</p>
+                            <p><strong>Memory Used:</strong> ${gpu.memory_used.toFixed(0)} MB</p>
+                            <p><strong>Memory Total:</strong> ${gpu.memory_total.toFixed(0)} MB</p>
+                            <p><strong>Temperature:</strong> ${gpu.temperature.toFixed(1)}°C</p>
+                        </div>
+                    </div>
+                </div>`;
+        });
+        detHtml += '</div>';
+        detailsContainer.innerHTML = detHtml;
+    } else {
+        detailsContainer.innerHTML = '<div class="text-muted text-center">No GPU information available</div>';
+    }
+
+    // GPU Chart Update
+    if (gpuChart && data.history && data.history.gpu) {
+        const labels = data.history.gpu.map(item => new Date(item.timestamp).toLocaleTimeString());
+        gpuChart.data.labels = labels;
+
+        const colors = ['rgb(255, 99, 132)', 'rgb(54, 162, 235)', 'rgb(255, 205, 86)', 'rgb(75, 192, 192)'];
+        gpuChart.data.datasets = [];
+
+        const gpuCount = (info.gpu && info.gpu.length) ? info.gpu.length : 0;
+        for (let i = 0; i < gpuCount; i++) {
+            gpuChart.data.datasets.push({
+                label: `GPU ${i} Utilization`,
+                data: data.history.gpu.map(item => {
+                    const g = (item.gpus || []).find(x => x.id === i);
+                    return g ? (g.utilization ?? 0) : 0;
+                }),
+                borderColor: colors[i % colors.length],
+                backgroundColor: colors[i % colors.length] + '20',
+                tension: 0.4
+            });
+        }
+
+        // Add predicted GPU dashed line
+        if (gpuPredVal !== null) {
+            let val = gpuPredVal;
+            if (val >= 0 && val <= 1) val *= 100;
+            predHistory.push(val);
+            if (predHistory.length > 50) predHistory.shift();
+        }
+        const alignedPred = Array(labels.length - predHistory.length).fill(null).concat(predHistory);
+
+        // push predicted dataset last so legend ordering remains clear
+        gpuChart.data.datasets.push({
+            label: 'Predicted GPU %',
+            data: alignedPred,
+            borderColor: 'rgb(255, 140, 0)',
+            borderDash: [6, 4],
+            tension: 0.2,
+            fill: false,
+            spanGaps: true
+        });
+
+        gpuChart.update('none');
+    }
+}
+
+document.addEventListener('DOMContentLoaded', function() {
+    initializeCharts();
+
+    if (typeof io === 'function') {
+        const socket = io();
+        socket.on('connect', () => console.debug('Socket connected'));
+        socket.on('system_update', payload => updateGpuData(payload || {}));
+    } else {
+        console.warn('Socket.IO not found');
+    }
+});
+</script>
+{% endblock %}

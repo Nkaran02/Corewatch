@@ -1,0 +1,397 @@
+{% extends "base.html" %}
+
+{% block title %}AI Chat Bot - Corewatch{% endblock %}
+{% block page_title %}Local System Assistant{% endblock %}
+
+{% block content %}
+    <script src="https://cdn.tailwindcss.com"></script>
+
+    <style>
+        /* BASE LAYOUT FIX: Reset conflicting styles and ensure the chat window uses available space */
+        .ai-chat-container {
+            width: 100%;
+            display: flex;
+            flex-direction: column;
+        }
+        #chat-window {
+            height: calc(100vh - 250px);
+            overflow-y: auto;
+            scroll-behavior: smooth;
+            border-radius: 15px;
+            box-shadow: 0 4px 15px rgba(0,0,0,0.1);
+        }
+        .ai-message * { margin-top: 0.5rem; margin-bottom: 0.5rem; }
+        .ai-message p:first-child { margin-top: 0; }
+        .ai-message h1, .ai-message h2, .ai-message h3 { font-weight: bold; margin-top: 1rem; margin-bottom: 0.5rem; }
+        .ai-message ul, .ai-message ol { padding-left: 1.5rem; list-style-position: outside; }
+        .ai-message ul li { list-style-type: disc; }
+        .ai-message ol li { list-style-type: decimal; }
+        .ai-message strong { font-weight: 700; }
+        .ai-message code { background-color: #e5e7eb; padding: 2px 4px; border-radius: 4px; font-size: 0.875rem; color: #b91c1c; }
+        .ai-message pre {
+            background-color: #1f2937;
+            color: #f3f4f6;
+            padding: 1rem;
+            border-radius: 0.5rem;
+            overflow-x: auto;
+            font-size: 0.875rem;
+        }
+
+        /* Suggestion card tweaks */
+        .suggestion-card { border-left: 4px solid #0d6efd; padding: 12px; margin-top: 8px; border-radius: 6px; background: #fbfbff; }
+        .suggest-btns button { margin-left: 6px; }
+    </style>
+
+    <script>document.documentElement.style.fontFamily = "'Inter', sans-serif";</script>
+
+    <p class="text-gray-500 mb-4">Get advanced insights based on your system monitoring data using a local, rule-based bot.</p>
+
+    <div class="ai-chat-container">
+
+        <div id="chat-window" class="bg-white p-4 border border-gray-200 shadow-lg mb-3">
+            <div class="flex items-start mb-4">
+                <div class="flex-shrink-0 w-8 h-8 bg-blue-500 text-white rounded-full flex items-center justify-center font-bold">Bot</div>
+                <div class="ml-3 p-4 bg-gray-100 rounded-2xl rounded-tl-none max-w-full">
+                    <p class="text-sm font-semibold text-blue-700 mb-1">Local System Bot</p>
+                    <div class="ai-message text-gray-700">
+                        Hello! I am your <strong>Advanced Local System Assistant</strong> 🧠. I use conditional logic to diagnose your system's health.
+                        <br><br>
+                        Ask me for a <strong>full status</strong> or diagnose specific components like <code>CPU</code>, <code>Memory</code>, <code>Disk</code>, or <code>Alerts</code>.
+                    </div>
+                    <div class="text-xs text-gray-400 mt-2">Initial Greeting</div>
+                </div>
+            </div>
+        </div>
+
+        <!-- place to show action results -->
+        <div id="ai-action-result" class="mt-2"></div>
+
+        <div class="input-group mb-3 bg-white p-2 rounded-xl shadow-lg border border-gray-200">
+            <input type="text" id="user-input" placeholder="Ask for full status or check CPU, Memory, Disk..." 
+                   class="form-control border-0 focus:ring-0 focus:border-0" 
+                   onkeydown="if(event.key === 'Enter') sendMessage()">
+            <button onclick="sendMessage()" id="send-button"
+                    class="btn btn-primary bg-blue-600 text-white font-semibold hover:bg-blue-700 transition duration-150 disabled:bg-blue-400">
+                Send
+            </button>
+        </div>
+
+        <div id="error-message" class="text-red-500 text-sm mt-2 hidden"></div>
+    </div>
+
+    <!-- Confirmation modal (Bootstrap 5) -->
+    <div class="modal fade" id="confirmActionModal" tabindex="-1" aria-hidden="true">
+      <div class="modal-dialog">
+        <div class="modal-content">
+          <div class="modal-header">
+            <h5 class="modal-title">Confirm Action</h5>
+            <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+          </div>
+          <div class="modal-body">
+            <div id="confirmActionText"></div>
+            <pre id="confirmActionDetails" style="white-space:pre-wrap; background:#f8f9fa; padding:8px; border-radius:4px; display:none;"></pre>
+          </div>
+          <div class="modal-footer">
+            <button id="confirmCancelBtn" type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+            <button id="confirmApplyBtn" type="button" class="btn btn-danger">Apply</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+{% endblock %}
+
+{% block scripts %}
+    <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+
+    <script>
+        // constants and elements
+        const API_QUERY_URL = window.location.origin + '/api/local_query';
+        const chatWindow = document.getElementById('chat-window');
+        const userInput = document.getElementById('user-input');
+        const sendButton = document.getElementById('send-button');
+        const errorMessageDiv = document.getElementById('error-message');
+        const aiActionResultEl = document.getElementById('ai-action-result');
+
+        // helper: append a chat message
+        function appendMessage(role, contentHtml) {
+            const isAI = role === 'ai';
+            const avatarLabel = isAI ? 'Bot' : 'You';
+            const html = `
+                <div class="d-flex mb-4 ${isAI ? 'justify-content-start' : 'justify-content-end'}">
+                    ${isAI ? `<div class="flex-shrink-0 w-8 h-8 bg-blue-500 text-white rounded-circle d-flex align-items-center justify-content-center font-bold me-2">${avatarLabel}</div>` : ''}
+                    <div class="p-3 ${isAI ? 'bg-light rounded-2xl rounded-tl-none max-w-75' : 'bg-success text-white rounded-2xl rounded-tr-none max-w-75'}">
+                        <p class="text-sm font-semibold ${isAI ? 'text-blue-700' : 'text-white'} mb-1">${isAI ? 'Local System Bot' : 'You'}</p>
+                        <div class="${isAI ? 'ai-message text-gray-700' : 'text-white'}" data-role="${role}">${contentHtml}</div>
+                        <div class="text-xs ${isAI ? 'text-gray-400' : 'text-green-200'} mt-2">${new Date().toLocaleTimeString()}</div>
+                    </div>
+                    ${!isAI ? `<div class="flex-shrink-0 w-8 h-8 bg-success text-white rounded-circle d-flex align-items-center justify-content-center font-bold ms-2">${avatarLabel}</div>` : ''}
+                </div>
+            `;
+            chatWindow.insertAdjacentHTML('beforeend', html);
+            chatWindow.scrollTop = chatWindow.scrollHeight;
+        }
+
+        function createLoadingIndicator() {
+            const html = `
+                <div class="d-flex mb-4" id="ai-loading">
+                    <div class="flex-shrink-0 w-8 h-8 bg-blue-500 text-white rounded-circle d-flex align-items-center justify-content-center font-bold me-2">Bot</div>
+                    <div class="p-3 bg-light rounded-2xl rounded-tl-none max-w-75">
+                        <p class="text-sm font-semibold text-blue-700 mb-1">Local System Bot</p>
+                        <div class="d-flex align-items-center">
+                            <i class="fas fa-spinner fa-spin me-3 text-blue-500"></i>
+                            <span class="text-gray-600">Analyzing metrics and generating advanced report...</span>
+                        </div>
+                    </div>
+                </div>
+            `;
+            chatWindow.insertAdjacentHTML('beforeend', html);
+            chatWindow.scrollTop = chatWindow.scrollHeight;
+        }
+
+        function removeLoadingIndicator() {
+            const loading = document.getElementById('ai-loading');
+            if (loading) loading.remove();
+        }
+
+        // markdown render (marked)
+        function markdownToHtml(markdown) {
+            const renderer = new marked.Renderer();
+            renderer.link = (href, title, text) => `<a href="${href}" target="_blank" rel="noopener noreferrer" title="${title || ''}" class="text-blue-500 hover:text-blue-700">${text}</a>`;
+            return marked.parse(markdown, { renderer: renderer });
+        }
+
+        // Renders the analyzer response structure (handles string fallback)
+        function renderAnalyzerResponse(respObj) {
+            // respObj expected: { text, suggestions, explanation }
+            // If respObj is string => show as text
+            if (!respObj) {
+                appendMessage('ai', '<div class="text-muted">No response</div>');
+                return;
+            }
+            // If backend returned a plain string (legacy)
+            if (typeof respObj === 'string') {
+                appendMessage('ai', markdownToHtml(respObj));
+                return;
+            }
+
+            // show main text
+            const textHtml = markdownToHtml(respObj.text || '');
+            appendMessage('ai', textHtml);
+
+            // show explanation (if any)
+            if (Array.isArray(respObj.explanation) && respObj.explanation.length > 0) {
+                const expl = respObj.explanation.join(' · ');
+                // small muted explanation card appended separately
+                const eHtml = `<div class="text-muted small mt-2">${escapeHtml(expl)}</div>`;
+                chatWindow.insertAdjacentHTML('beforeend', eHtml);
+                chatWindow.scrollTop = chatWindow.scrollHeight;
+            }
+
+            // suggestions
+            const suggestions = Array.isArray(respObj.suggestions) ? respObj.suggestions : [];
+            if (suggestions.length === 0) return;
+
+            // build suggestion block HTML
+            const sugHtml = suggestions.map(s => {
+                const evid = Array.isArray(s.evidence) ? s.evidence.join('; ') : '';
+                return `
+                    <div class="suggestion-card" id="suggest-${escapeHtml(s.id)}">
+                        <div class="d-flex justify-content-between align-items-start">
+                            <div>
+                                <div class="fw-semibold">${escapeHtml(s.text)}</div>
+                                <div class="text-muted small mt-1">risk: ${escapeHtml(s.risk || 'low')} ${s.confidence ? '· confidence: ' + Math.round(s.confidence*100) + '%' : ''}</div>
+                                ${evid ? `<div class="text-muted small mt-1">evidence: ${escapeHtml(evid)}</div>` : ''}
+                            </div>
+                            <div class="suggest-btns">
+                                <button class="btn btn-outline-secondary btn-sm suggest-explain-btn" data-suggestion-id="${escapeHtml(s.id)}">Explain</button>
+                                <button class="btn btn-outline-primary btn-sm suggest-apply-btn" data-suggestion-id="${escapeHtml(s.id)}">Apply</button>
+                                <button class="btn btn-outline-danger btn-sm suggest-ignore-btn" data-suggestion-id="${escapeHtml(s.id)}">Ignore</button>
+                            </div>
+                        </div>
+                    </div>
+                `;
+            }).join('\n');
+
+            chatWindow.insertAdjacentHTML('beforeend', sugHtml);
+            chatWindow.scrollTop = chatWindow.scrollHeight;
+
+            // add listeners to the newly created buttons
+            suggestions.forEach(s => {
+                const explainBtn = document.querySelector(`#suggest-${cssEscape(s.id)} .suggest-explain-btn`);
+                const applyBtn = document.querySelector(`#suggest-${cssEscape(s.id)} .suggest-apply-btn`);
+                const ignoreBtn = document.querySelector(`#suggest-${cssEscape(s.id)} .suggest-ignore-btn`);
+
+                if (explainBtn) explainBtn.addEventListener('click', () => showExplanationForSuggestion(s));
+                if (applyBtn) applyBtn.addEventListener('click', () => promptConfirmAndApply(s));
+                if (ignoreBtn) ignoreBtn.addEventListener('click', () => markIgnored(s.id));
+            });
+        }
+
+        // small helpers
+        function escapeHtml(s) {
+            if (s === null || s === undefined) return '';
+            return String(s)
+                .replace(/&/g, "&amp;")
+                .replace(/</g, "&lt;")
+                .replace(/>/g, "&gt;")
+                .replace(/"/g, "&quot;")
+                .replace(/'/g, "&#039;");
+        }
+        function cssEscape(s) {
+            // simple CSS id-safe replacement (for our limited use)
+            return String(s).replace(/[^a-zA-Z0-9\-_:.]/g, function(ch) { return ('\\' + ch); });
+        }
+
+        // Suggestion UI handlers
+        function showExplanationForSuggestion(s) {
+            if (!s) return;
+            const explanation = s.explanation || s.text || JSON.stringify(s.action || {});
+            // append explanation as a small card in the chat
+            const html = `<div class="mt-2 alert alert-info"><strong>Explanation:</strong> ${escapeHtml(explanation)}</div>`;
+            chatWindow.insertAdjacentHTML('beforeend', html);
+            chatWindow.scrollTop = chatWindow.scrollHeight;
+        }
+
+        function markIgnored(id) {
+            const el = document.getElementById('suggest-' + id);
+            if (el) {
+                el.style.opacity = '0.5';
+                el.querySelectorAll('button').forEach(b => b.disabled = true);
+                aiActionResultEl.innerHTML = `<div class="alert alert-secondary py-1">Suggestion ${escapeHtml(id)} ignored.</div>`;
+            }
+        }
+
+        // Confirm modal logic
+        let _pendingSuggestion = null;
+        function promptConfirmAndApply(suggestion) {
+            if (!suggestion || !suggestion.action) {
+                aiActionResultEl.innerHTML = `<div class="alert alert-warning">No actionable details available for this suggestion.</div>`;
+                return;
+            }
+            _pendingSuggestion = suggestion;
+            document.getElementById('confirmActionText').textContent = `Apply action: ${suggestion.text}?`;
+            const detailsEl = document.getElementById('confirmActionDetails');
+            detailsEl.style.display = 'block';
+            detailsEl.textContent = JSON.stringify(suggestion.action, null, 2);
+
+            const modalEl = document.getElementById('confirmActionModal');
+            const bsModal = bootstrap.Modal.getOrCreateInstance(modalEl);
+            bsModal.show();
+
+            const applyBtn = document.getElementById('confirmApplyBtn');
+            // attach one-time handler
+            const handler = async function () {
+                applyBtn.removeEventListener('click', handler);
+                bsModal.hide();
+                await executeAction(suggestion.action, suggestion.id);
+            };
+            applyBtn.addEventListener('click', handler);
+        }
+
+        function actionToEndpoint(action) {
+            if (!action || !action.type) return null;
+            switch (action.type) {
+                case 'kill_process':
+                case 'kill_process_command':
+                    return { url: '/api/action/kill_process', body: { pid: action.pid, confirm: true } };
+                case 'restart_service':
+                    return { url: '/api/action/restart_service', body: { service: action.service || action.name, confirm: true } };
+                case 'cleanup_tmp':
+                    return { url: '/api/action/cleanup_tmp', body: { path: action.path || '/tmp', older_than_days: action.older_than_days || 7, confirm: true } };
+                case 'adjust_refresh':
+                    return { url: null, body: null, advice: `Change refresh interval to ${action.interval_seconds}s in the server config.` };
+                case 'increase_swap_advice':
+                    return { url: null, body: null, advice: 'Consider adding a swap file or increasing swap space. This is informational.' };
+                default:
+                    return { url: null, body: null };
+            }
+        }
+
+        async function executeAction(action, suggestionId) {
+            const mapping = actionToEndpoint(action);
+            if (!mapping) {
+                aiActionResultEl.innerHTML = `<div class="alert alert-warning">Unknown action type.</div>`;
+                return;
+            }
+            if (mapping.advice) {
+                aiActionResultEl.innerHTML = `<div class="alert alert-info">${escapeHtml(mapping.advice)}</div>`;
+                return;
+            }
+            if (!mapping.url) {
+                aiActionResultEl.innerHTML = `<div class="alert alert-warning">No server endpoint available for this action.</div>`;
+                return;
+            }
+
+            aiActionResultEl.innerHTML = `<div class="alert alert-info py-1">Executing action...</div>`;
+            try {
+                const res = await fetch(mapping.url, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(mapping.body)
+                });
+                const data = await res.json();
+                if (res.ok && data.success) {
+                    aiActionResultEl.innerHTML = `<div class="alert alert-success py-1">Action applied: ${escapeHtml(data.message || JSON.stringify(data))}</div>`;
+                    const el = document.getElementById('suggest-' + suggestionId);
+                    if (el) { el.style.opacity = '0.6'; el.querySelectorAll('button').forEach(b => b.disabled = true); }
+                } else {
+                    const err = data.error || data.message || JSON.stringify(data);
+                    aiActionResultEl.innerHTML = `<div class="alert alert-danger py-1">Action failed: ${escapeHtml(err)}</div>`;
+                }
+            } catch (err) {
+                aiActionResultEl.innerHTML = `<div class="alert alert-danger py-1">Network error applying action: ${escapeHtml(String(err))}</div>`;
+            }
+        }
+
+        // CSS-safe id helper for querySelector
+        // (Already defined: cssEscape)
+
+        // sendMessage - main interaction with backend
+        async function sendMessage() {
+            const prompt = userInput.value.trim();
+            if (prompt === '') return;
+
+            // display user message
+            appendMessage('user', `<p>${escapeHtml(prompt)}</p>`);
+            userInput.value = '';
+
+            // show loading
+            sendButton.disabled = true;
+            userInput.disabled = true;
+            errorMessageDiv.classList.add('hidden');
+            createLoadingIndicator();
+
+            try {
+                const response = await fetch(API_QUERY_URL, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ prompt: prompt })
+                });
+
+                if (!response.ok) {
+                    throw new Error(`Server returned status ${response.status}`);
+                }
+
+                const data = await response.json();
+                removeLoadingIndicator();
+
+                // backend returns { response: <string or structured> }
+                let botResp = data.response;
+                // If backend returned our updated structured object directly, use it.
+                // Older behavior may return string; handle both.
+                renderAnalyzerResponse(botResp);
+
+            } catch (error) {
+                removeLoadingIndicator();
+                console.error("Local Query Error:", error);
+                errorMessageDiv.textContent = `Error: Failed to get response from the Local Bot. Ensure the server is running and the monitoring thread has started. (${escapeHtml(String(error))})`;
+                errorMessageDiv.classList.remove('hidden');
+            } finally {
+                sendButton.disabled = false;
+                userInput.disabled = false;
+                userInput.focus();
+            }
+        }
+    </script>
+{% endblock %}
