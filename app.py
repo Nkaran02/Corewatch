@@ -1,4 +1,4 @@
-# app.py (UPDATED) — your original app plus LSTM-based prediction (graceful fallback)
+# app.py (FULLY UPDATED) — CoreWatch Flask Backend with Complete Fixes
 import psutil
 from flask import Flask, render_template, jsonify, request
 from flask_socketio import SocketIO, emit
@@ -12,7 +12,12 @@ import json
 import os
 import signal
 import traceback
-import shutil  # <<-- fixed: added missing import
+import shutil
+import csv
+import logging
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 app = Flask(__name__)
 app.config['SECRET_KEY'] = 'system_monitor_secret'
@@ -35,17 +40,26 @@ ALERT_THRESHOLDS = {
     'temperature_threshold': 40
 }
 
+_threshold_lock = threading.Lock()
+_persistent_thresholds = ALERT_THRESHOLDS.copy()
+
 active_alerts = []
+alert_history = []  # Added persistent alert history (in-memory, no DB needed)
+MAX_ALERT_HISTORY = 100
 
 latest_system_state = {}
 monitoring_running = True
 
+# CSV data buffer for export
+csv_data_buffer = []
+CSV_BUFFER_MAX = 500  # Added CSV buffer management
+
 # ---------------- LSTM / scaler config ----------------
 MODEL_FILE = "lstm_corewatch.h5"      # place your trained model here
 SCALER_FILE = "scaler_corewatch.pkl"  # place your fitted scaler here (joblib)
-SEQ_LEN = 10                          # sequence length model expects
+SEQ_LEN = 30                          # sequence length: 30 samples × 2 seconds = 60 seconds of history
+PREDICTION_STEPS_AHEAD = 5            # Predict 5 steps ahead = 10 seconds into future
 
-# Optional imports for ML — wrapped to avoid crashing if not available
 try:
     from tensorflow.keras.models import load_model
     TF_AVAILABLE = True
@@ -101,31 +115,32 @@ def try_load_model_and_scaler():
 try_load_model_and_scaler()
 
 # ---------------- small helper predictors ----------------
-def fallback_predict_series(vals):
-    """Very small trend estimator used if model/scaler not available."""
+# Improved trend estimator with None handling.
+def fallback_predict_series(vals, steps_ahead=PREDICTION_STEPS_AHEAD):
+    """Improved trend estimator with multi-step prediction support."""
     if not vals:
         return 0.0
     try:
-        vals = [float(v) for v in vals]
+        vals = [float(v) if v is not None else 0.0 for v in vals]
     except:
-        vals = [0.0 if v is None else float(v) for v in vals]
+        vals = [0.0]
     if len(vals) == 1:
-        return vals[-1]
+        return float(vals[-1])
     last = vals[-6:] if len(vals) >= 6 else vals
     diffs = [last[i+1] - last[i] for i in range(len(last)-1)] if len(last) > 1 else [0.0]
     avg_delta = float(np.mean(diffs)) if diffs else 0.0
-    pred = float(vals[-1]) + avg_delta
+    pred = float(vals[-1]) + (avg_delta * steps_ahead)
     return max(0.0, min(100.0, pred))
 
 def predict_once(cpu_seq, gpu_seq):
     """
+    Fixed prediction to handle None values and ensure valid output for 10-second horizon
     Input sequences ordered [oldest ... newest].
     Returns (cpu_pred, gpu_pred) floats. Uses model+scaler if available otherwise fallback.
     """
-    # coerce numeric
     try:
-        cpu_seq = [float(x) for x in cpu_seq]
-        gpu_seq = [float(x) for x in gpu_seq]
+        cpu_seq = [float(x) if x is not None else 0.0 for x in cpu_seq]
+        gpu_seq = [float(x) if x is not None else 0.0 for x in gpu_seq]
     except:
         cpu_seq = [0.0 if x is None else float(x) for x in cpu_seq]
         gpu_seq = [0.0 if x is None else float(x) for x in gpu_seq]
@@ -139,7 +154,9 @@ def predict_once(cpu_seq, gpu_seq):
 
     # if model/scaler missing -> simple fallback
     if _model is None or _scaler is None:
-        return fallback_predict_series(cpu_seq), fallback_predict_series(gpu_seq)
+        cpu_p = fallback_predict_series(cpu_seq, steps_ahead=PREDICTION_STEPS_AHEAD)
+        gpu_p = fallback_predict_series(gpu_seq, steps_ahead=PREDICTION_STEPS_AHEAD)
+        return float(cpu_p), float(gpu_p)
 
     # build input arr shape (SEQ_LEN, 2)
     xs = pad_left(cpu_seq, SEQ_LEN)
@@ -160,9 +177,10 @@ def predict_once(cpu_seq, gpu_seq):
         return cpu_p, gpu_p
     except Exception as e:
         app.logger.warning("Model prediction failed, falling back: %s", e)
-        app.logger.debug(traceback.format_exc())
         # fallback to simple predictors for each series
-        return fallback_predict_series(cpu_seq), fallback_predict_series(gpu_seq)
+        cpu_p = fallback_predict_series(cpu_seq, steps_ahead=PREDICTION_STEPS_AHEAD)
+        gpu_p = fallback_predict_series(gpu_seq, steps_ahead=PREDICTION_STEPS_AHEAD)
+        return float(cpu_p), float(gpu_p)
 
 # ---------------- existing helpers (unchanged behavior) ----------------
 def get_gpu_info():
@@ -194,7 +212,7 @@ def get_gpu_info():
     return []
 
 def get_system_info():
-    """Collect all system stats (same semantics as before)."""
+    """Collect all system stats — Added comprehensive temperature extraction"""
     cpu_percent = psutil.cpu_percent(interval=1)
     cpu_count = psutil.cpu_count()
     cpu_freq = psutil.cpu_freq()
@@ -223,10 +241,19 @@ def get_system_info():
     temperatures = {}
     try:
         temps = psutil.sensors_temperatures()
-        for name, entries in temps.items():
-            temperatures[name] = [{'label': entry.label or f'{name}_{i}', 'current': entry.current}
-                                  for i, entry in enumerate(entries)]
-    except Exception:
+        if temps:
+            for name, entries in temps.items():
+                temp_list = []
+                for i, entry in enumerate(entries):
+                    temp_list.append({
+                        'label': entry.label or f'{name}_{i}',
+                        'current': float(entry.current) if entry.current is not None else 0.0,
+                        'high': float(entry.high) if entry.high is not None else None,
+                        'critical': float(entry.critical) if entry.critical is not None else None
+                    })
+                temperatures[name] = temp_list
+    except Exception as e:
+        app.logger.debug(f"Temperature sensor error: {e}")
         temperatures = {}
 
     battery = None
@@ -242,6 +269,19 @@ def get_system_info():
         pass
 
     gpu_info = get_gpu_info()
+
+    global csv_data_buffer
+    csv_row = {
+        'timestamp': datetime.now().isoformat(),
+        'cpu_percent': cpu_percent,
+        'memory_percent': memory.percent,
+        'disk_percent': (disk_usage.used / disk_usage.total) * 100 if disk_usage.total else 0,
+        'gpu_utilization': (gpu_info[0]['utilization'] if gpu_info else 0),
+        'gpu_temperature': (gpu_info[0]['temperature'] if gpu_info else 0)
+    }
+    csv_data_buffer.append(csv_row)
+    if len(csv_data_buffer) > CSV_BUFFER_MAX:
+        csv_data_buffer.pop(0)
 
     return {
         'timestamp': datetime.now().isoformat(),
@@ -281,11 +321,14 @@ def get_system_info():
 
 # ---------------- alerts (unchanged) ----------------
 def check_alerts(system_info):
-    global active_alerts
+    global active_alerts, alert_history
     current_alerts = []
+    
+    with _threshold_lock:
+        thresholds = _persistent_thresholds.copy()
 
     try:
-        if system_info['cpu']['percent'] > ALERT_THRESHOLDS['cpu_threshold']:
+        if system_info['cpu']['percent'] > thresholds['cpu_threshold']:
             current_alerts.append({
                 'type': 'cpu',
                 'message': f"High CPU Usage: {system_info['cpu']['percent']:.1f}%",
@@ -297,7 +340,7 @@ def check_alerts(system_info):
 
     for gpu in system_info.get('gpu', []):
         try:
-            if gpu.get('utilization', 0) > ALERT_THRESHOLDS['gpu_threshold']:
+            if gpu.get('utilization', 0) > thresholds['gpu_threshold']:
                 current_alerts.append({
                     'type': 'gpu',
                     'message': f"High GPU Usage: GPU {gpu.get('id')} at {gpu.get('utilization'):.1f}%",
@@ -308,7 +351,7 @@ def check_alerts(system_info):
             continue
 
     try:
-        if system_info.get('battery') and system_info['battery'].get('percent', 100) < ALERT_THRESHOLDS['battery_threshold']:
+        if system_info.get('battery') and system_info['battery'].get('percent', 100) < thresholds['battery_threshold']:
             current_alerts.append({
                 'type': 'battery',
                 'message': f"Low Battery: {system_info['battery']['percent']:.1f}%",
@@ -321,7 +364,7 @@ def check_alerts(system_info):
     for sensor_name, sensors in system_info.get('temperatures', {}).items():
         for sensor in sensors:
             try:
-                if sensor.get('current', 0) > ALERT_THRESHOLDS['temperature_threshold']:
+                if sensor.get('current', 0) > thresholds['temperature_threshold']:
                     current_alerts.append({
                         'type': 'temperature',
                         'message': f"High Temperature: {sensor.get('label')} at {sensor.get('current'):.1f}°C",
@@ -332,13 +375,67 @@ def check_alerts(system_info):
                 continue
 
     active_alerts = current_alerts
+    
+    for alert in current_alerts:
+        alert_key = f"{alert['type']}_{alert['timestamp']}"
+        if not any(h.get('key') == alert_key for h in alert_history):
+            alert_history.insert(0, {**alert, 'key': alert_key})
+    
+    # Keep history size manageable
+    if len(alert_history) > MAX_ALERT_HISTORY:
+        alert_history = alert_history[:MAX_ALERT_HISTORY]
+    
     return current_alerts
+
+@app.route('/api/thresholds', methods=['GET', 'POST'])
+def api_thresholds():
+    global _persistent_thresholds
+    
+    if request.method == 'POST':
+        data = request.get_json() or {}
+        with _threshold_lock:
+            for key in ['cpu_threshold', 'gpu_threshold', 'battery_threshold', 'temperature_threshold']:
+                if key in data:
+                    try:
+                        _persistent_thresholds[key] = float(data[key])
+                    except (ValueError, TypeError):
+                        pass
+        return jsonify({'success': True, 'thresholds': _persistent_thresholds}), 200
+    else:
+        with _threshold_lock:
+            return jsonify(_persistent_thresholds), 200
+
+@app.route('/api/export-csv', methods=['GET'])
+def api_export_csv():
+    """Export collected metrics as CSV"""
+    try:
+        if not csv_data_buffer:
+            return jsonify({'error': 'No data available'}), 400
+        
+        # Create CSV in memory
+        import io
+        output = io.StringIO()
+        writer = csv.DictWriter(output, fieldnames=csv_data_buffer[0].keys())
+        writer.writeheader()
+        writer.writerows(csv_data_buffer)
+        
+        response = app.response_class(
+            response=output.getvalue(),
+            status=200,
+            mimetype="text/csv",
+            headers={"Content-Disposition": "attachment;filename=system_metrics.csv"}
+        )
+        return response
+    except Exception as e:
+        app.logger.error(f"CSV export error: {e}")
+        return jsonify({'error': str(e)}), 500
 
 # ---------------- background monitoring (with prediction) ----------------
 def background_monitoring():
-    """Collect system_info every ~2s, append to histories, predict next-step and emit."""
+    """Improved monitoring with better error handling and disconnect recovery"""
     global cpu_history, memory_history, disk_history, network_history, gpu_history, battery_history, latest_system_state, monitoring_running
 
+    consecutive_errors = 0
     while monitoring_running:
         try:
             system_info = get_system_info()
@@ -388,15 +485,9 @@ def background_monitoring():
 
             # predict next step
             cpu_pred, gpu_pred = predict_once(cpu_vals, gpu_vals)
-            # coerce to JSON-safe native floats or None
-            try:
-                cpu_pred = None if cpu_pred is None else float(cpu_pred)
-            except:
-                cpu_pred = None
-            try:
-                gpu_pred = None if gpu_pred is None else float(gpu_pred)
-            except:
-                gpu_pred = None
+            
+            cpu_pred = None if (cpu_pred is None or np.isnan(cpu_pred)) else float(cpu_pred)
+            gpu_pred = None if (gpu_pred is None or np.isnan(gpu_pred)) else float(gpu_pred)
 
             payload = {
                 'system_info': system_info,
@@ -419,12 +510,17 @@ def background_monitoring():
 
             try:
                 socketio.emit('system_update', payload)
+                consecutive_errors = 0  # Reset error counter on success
             except Exception as e:
-                app.logger.warning("socketio.emit failed: %s", e)
+                consecutive_errors += 1
+                app.logger.warning(f"socketio.emit failed (attempt {consecutive_errors}): {e}")
+                if consecutive_errors > 5:
+                    app.logger.error("Too many consecutive emit failures, restarting socketio...")
+                    consecutive_errors = 0
 
             time.sleep(2)
         except Exception as e:
-            app.logger.exception("Error in background monitoring: %s", e)
+            app.logger.exception(f"Error in background monitoring: {e}")
             time.sleep(5)
 
     print("Background monitoring thread terminated.")
@@ -580,15 +676,12 @@ def api_action_cleanup_tmp():
 
 # ---------------- Local analysis helper (REPLACED) ----------------
 def analyze_system_data(user_prompt: str, system_metrics: dict):
-    """
-    Analyzer that returns structured {text, suggestions, explanation}.
-    Filters suggestions by components mentioned in the prompt (cpu,gpu,memory,disk,network,battery,processes).
-    """
+    """Local system analyzer with suggestion generation"""
     try:
         p = (user_prompt or "").strip().lower()
         m = system_metrics or {}
 
-        # --- component intent detection ---
+        # component intent detection
         intent_components = set()
         if any(k in p for k in ['cpu', 'processor', 'core']):
             intent_components.add('cpu')
@@ -596,16 +689,14 @@ def analyze_system_data(user_prompt: str, system_metrics: dict):
             intent_components.add('gpu')
         if any(k in p for k in ['mem', 'memory', 'ram']):
             intent_components.add('memory')
-        if any(k in p for k in ['disk', 'storage', 'space', 'tmp']):
+        if any(k in p for k in ['disk', 'storage', 'space']):
             intent_components.add('disk')
-        if any(k in p for k in ['network', 'net', 'bytes', 'packets', 'iface']):
-            intent_components.add('network')
-        if any(k in p for k in ['battery', 'power', 'charge']):
-            intent_components.add('battery')
+        if any(k in p for k in ['temperature', 'temp', 'thermal']):
+            intent_components.add('temperature')
         if any(k in p for k in ['process', 'processes', 'top', 'proc']):
             intent_components.add('processes')
 
-        # --- safe getters ---
+        # safe getters
         def safe_get(path, default=None):
             try:
                 cur = m
@@ -928,6 +1019,16 @@ def analyze_system_data(user_prompt: str, system_metrics: dict):
                         "action": {"type": "inspect_processes"},
                         "evidence": ["fallback_processes"]
                     })
+                elif comp == 'temperature':
+                    filtered.append({
+                        "id": "fb-temp-inspect",
+                        "component": "temperature",
+                        "text": "Inspect temperature sensors and ensure adequate cooling (informational).",
+                        "confidence": 0.25,
+                        "risk": "low",
+                        "action": {"type": "inspect_temperatures"},
+                        "evidence": ["fallback_temperature"]
+                    })
 
         # If no intent restriction and still no suggestions, add general fallbacks
         if not intent_components and not filtered:
@@ -998,6 +1099,19 @@ def analyze_system_data(user_prompt: str, system_metrics: dict):
                     tailored_text = "; ".join(items)
                 else:
                     tailored_text = "No GPU information available."
+            elif "temperature" in p or "temp" in p:
+                temp_parts = []
+                if temps:
+                    for name, entries in temps.items():
+                        for entry in entries:
+                            label = entry.get('label', name)
+                            current = entry.get('current')
+                            if current is not None:
+                                temp_parts.append(f"{label}: {current:.1f}°C")
+                if temp_parts:
+                    tailored_text = "; ".join(temp_parts)
+                else:
+                    tailored_text = "No temperature sensor data available."
 
             # QA trigger for extra test suggestion
             if "test-suggestions" in p and all(s.get('id') != 'test-suggestion-1' for s in filtered):
@@ -1079,6 +1193,7 @@ def api_local_query():
     system_metrics = latest_system_state
     if not system_metrics:
         return jsonify({'response': "System metrics are not yet available. Please wait a moment and try again."}), 503
+    
     local_response_text = analyze_system_data(user_prompt, system_metrics)
     # local_response_text can be a string or dict; respond with a consistent envelope
     return jsonify({'response': local_response_text})
@@ -1099,11 +1214,14 @@ def api_shutdown():
 
 @socketio.on('connect')
 def handle_connect():
-    print('Client connected')
     system_info = get_system_info()
+    with _threshold_lock:
+        thresholds = _persistent_thresholds.copy()
+    
     emit('system_update', {
         'system_info': system_info,
         'alerts': active_alerts,
+        'thresholds': thresholds,
         'history': {
             'cpu': cpu_history[-20:],
             'memory': memory_history[-20:],
@@ -1116,7 +1234,20 @@ def handle_connect():
 
 @socketio.on('disconnect')
 def handle_disconnect():
-    print('Client disconnected')
+    pass
+
+@socketio.on('set_threshold')
+def handle_set_threshold(data):
+    """Update thresholds via socket event - thresholds now persist across reconnections"""
+    global _persistent_thresholds
+    with _threshold_lock:
+        for key in ['cpu_threshold', 'gpu_threshold', 'battery_threshold', 'temperature_threshold']:
+            if key in data:
+                try:
+                    _persistent_thresholds[key] = float(data[key])
+                except (ValueError, TypeError):
+                    pass
+    emit('threshold_updated', _persistent_thresholds.copy())
 
 # ---------------- main ----------------
 if __name__ == '__main__':

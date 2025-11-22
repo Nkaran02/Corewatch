@@ -99,8 +99,16 @@
     let memoryChart, memoryPieChart;
 
     function initializeCharts() {
+        const memoryCanvasElement = document.getElementById('memoryChart');
+        const pieCanvasElement = document.getElementById('memoryPieChart');
+        
+        if (!memoryCanvasElement || !pieCanvasElement) {
+            console.warn('Memory chart canvases not found');
+            return;
+        }
+
         // Memory usage history chart
-        const ctx1 = document.getElementById('memoryChart').getContext('2d');
+        const ctx1 = memoryCanvasElement.getContext('2d');
         memoryChart = new Chart(ctx1, {
             type: 'line',
             data: {
@@ -119,7 +127,6 @@
                 maintainAspectRatio: false,
                 scales: {
                     x: {
-                        // labels are formatted time strings from updateSystemData
                         type: 'category',
                         title: {
                             display: true,
@@ -149,7 +156,7 @@
         });
 
         // Memory breakdown pie chart
-        const ctx2 = document.getElementById('memoryPieChart').getContext('2d');
+        const ctx2 = pieCanvasElement.getContext('2d');
         memoryPieChart = new Chart(ctx2, {
             type: 'doughnut',
             data: {
@@ -258,6 +265,13 @@
             memoryPieChart.update('none');
         }
     }
+
+    window.initializePageScripts = function() {
+        initializeCharts();
+        if (typeof systemData !== 'undefined' && systemData) {
+            updateSystemData(systemData);
+        }
+    };
 
     document.addEventListener('DOMContentLoaded', function() {
         initializeCharts();

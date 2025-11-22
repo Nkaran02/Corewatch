@@ -43,20 +43,34 @@
     </div>
 </div>
 
+<!-- Added comprehensive temperature display section -->
+<div class="row mb-4">
+    <div class="col-md-12">
+        <div class="card">
+            <div class="card-header">
+                <h5><i class="fas fa-thermometer-full"></i> System Temperatures</h5>
+            </div>
+            <div class="card-body" id="temperatures-container">
+                <div class="text-muted text-center">Loading temperature sensors...</div>
+            </div>
+        </div>
+    </div>
+</div>
+
 <div class="row mb-4">
     <div class="col-md-8">
         <div class="card">
             <div class="card-header">
-                <h5><i class="fas fa-chart-line"></i> CPU Usage History</h5>
+                <h5><i class="fas fa-chart-line"></i> CPU Usage History - <span style="color:#00aaff;"><i class="fas fa-line-chart"></i> Blue Dashed Line = 10s Prediction</span></h5>
             </div>
             <div class="card-body">
                 <div class="chart-container" style="height:360px;">
                     <canvas id="cpuChart"></canvas>
                 </div>
 
-                <!-- Predicted value shown separately -->
+                <!-- Predicted value shown separately with 10-second clarity -->
                 <div class="mt-3 text-center">
-                    <h5 id="cpu-pred" style="color:#00aaff;">Predicted CPU Usage: --%</h5>
+                    <h5 id="cpu-pred" style="color:#00aaff;">Predicted CPU Usage (10s ahead): --%</h5>
                 </div>
             </div>
         </div>
@@ -74,7 +88,6 @@
     </div>
 </div>
 
-<!-- Top 10 Processes Table -->
 <div class="row mb-4">
     <div class="col-md-12">
         <div class="card">
@@ -99,7 +112,6 @@
     </div>
 </div>
 
-<!-- CPU Info -->
 <div class="row">
     <div class="col-md-12">
         <div class="card">
@@ -121,11 +133,6 @@
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
 
 <script>
-/* cpu.html — CPU-only version (GPU references removed)
-   - keeps layout/design and socket behavior unchanged
-   - shows predicted CPU value and dashed predicted line on chart
-*/
-
 let cpuChart = null;
 window.cpuChart = null;
 const HISTORY_MAX = 200;
@@ -166,7 +173,7 @@ function initializeCharts() {
                     pointRadius: 2
                 },
                 {
-                    label: 'Predicted CPU %',
+                    label: 'Predicted CPU % (10s ahead)',
                     data: [],
                     borderColor: 'rgb(0, 170, 255)',
                     borderDash: [8,4],
@@ -233,17 +240,69 @@ function updateUI(payload) {
     document.getElementById('cpu-freq').textContent = (safeNum(freq) === null) ? '--' : Math.round(Number(freq));
     document.getElementById('cpu-cores').textContent = info?.cpu?.count ?? '--';
 
-    // temperature — only CPU sensors considered here
     let cpuTemp = '--';
-    if (info.temperatures) {
-        for (const [k, sensors] of Object.entries(info.temperatures)) {
-            if (Array.isArray(sensors) && sensors.length > 0 && sensors[0].current !== undefined) {
-                cpuTemp = sensors[0].current.toFixed(1) + '°C';
-                break;
+    if (info.temperatures && typeof info.temperatures === 'object') {
+        for (const [sensorName, sensors] of Object.entries(info.temperatures)) {
+            if (Array.isArray(sensors) && sensors.length > 0) {
+                for (const sensor of sensors) {
+                    const label = (sensor.label || '').toLowerCase();
+                    if (label.includes('package') || label.includes('core') || label.includes('cpu')) {
+                        const temp = sensor.current;
+                        if (temp !== undefined && temp !== null) {
+                            cpuTemp = Number(temp).toFixed(1) + '°C';
+                            break;
+                        }
+                    }
+                }
+                if (cpuTemp !== '--') break;
+            }
+        }
+        // If no CPU-specific temp found, use the first available
+        if (cpuTemp === '--') {
+            for (const [sensorName, sensors] of Object.entries(info.temperatures)) {
+                if (Array.isArray(sensors) && sensors.length > 0) {
+                    const temp = sensors[0].current;
+                    if (temp !== undefined && temp !== null) {
+                        cpuTemp = Number(temp).toFixed(1) + '°C';
+                        break;
+                    }
+                }
             }
         }
     }
     document.getElementById('cpu-temp').textContent = cpuTemp;
+
+    const tempContainer = document.getElementById('temperatures-container');
+    if (info.temperatures && Object.keys(info.temperatures).length > 0) {
+        let tempHtml = '<div class="row">';
+        for (const [sensorName, sensors] of Object.entries(info.temperatures)) {
+            if (Array.isArray(sensors)) {
+                for (const sensor of sensors) {
+                    const temp = sensor.current !== undefined ? Number(sensor.current).toFixed(1) : 'N/A';
+                    const label = sensor.label || sensorName;
+                    const highLimit = sensor.high ? Number(sensor.high).toFixed(1) : 'N/A';
+                    const critLimit = sensor.critical ? Number(sensor.critical).toFixed(1) : 'N/A';
+                    
+                    tempHtml += `
+                        <div class="col-md-6 mb-3">
+                            <div class="card">
+                                <div class="card-body">
+                                    <p><strong>${label}:</strong> ${temp}°C</p>
+                                    <small class="text-muted">
+                                        High: ${highLimit}°C | Critical: ${critLimit}°C
+                                    </small>
+                                </div>
+                            </div>
+                        </div>
+                    `;
+                }
+            }
+        }
+        tempHtml += '</div>';
+        tempContainer.innerHTML = tempHtml;
+    } else {
+        tempContainer.innerHTML = '<div class="text-muted text-center">No temperature sensors available on this system</div>';
+    }
 
     // per-core
     const perCoreContainer = document.getElementById('per-core-usage');
@@ -304,7 +363,7 @@ function updateUI(payload) {
         tbody.innerHTML = '<tr><td colspan="3" class="text-center text-muted">No active processes</td></tr>';
     }
 
-    // Chart update: history (expecting data.history.cpu array of {timestamp,value})
+    // Chart update: history
     if (window.cpuChart && data.history && Array.isArray(data.history.cpu)) {
         const history = data.history.cpu;
         const labels = history.map(h => {
@@ -315,40 +374,17 @@ function updateUI(payload) {
         window.cpuChart.data.datasets[0].data = values;
     }
 
-    // predicted CPU only
-   const preds = data.predictions || {};
-let rawCpuPred = (
-    preds.cpu_predicted ?? 
-    preds.cpu ?? 
-    preds.cpu_prediction ?? 
-    null
-);
+    const preds = data.predictions || {};
+    let rawCpuPred = (
+        preds.cpu_predicted ?? 
+        preds.cpu ?? 
+        null
+    );
 
-// Fallback: take last predicted chart point if none in predictions
-if (rawCpuPred === null && data.history && Array.isArray(data.history.cpu)) {
-    // check if app.py sends predicted points separately (e.g., data.history.predicted_cpu)
-    if (data.history.predicted_cpu && data.history.predicted_cpu.length > 0) {
-        const lastPred = data.history.predicted_cpu[data.history.predicted_cpu.length - 1];
-        if (typeof lastPred.value !== "undefined") rawCpuPred = lastPred.value;
-    }
-    // or use last non-null value from chart
-    else if (window.cpuChart && window.cpuChart.data.datasets[1]?.data.length > 0) {
-        const series = window.cpuChart.data.datasets[1].data;
-        const lastVal = series.slice().reverse().find(v => v !== null && !isNaN(v));
-        if (lastVal !== undefined) rawCpuPred = lastVal;
-    }
-}
+    const cpuPredValue = safeNum(rawCpuPred);
+    document.getElementById('cpu-pred').innerText = (cpuPredValue === null) ? 'Predicted CPU Usage (10s ahead): --%' : ('Predicted CPU Usage (10s ahead): ' + toPctString(cpuPredValue));
 
-const cpuPredValue = safeNum(rawCpuPred);
-
-// display value in text
-document.getElementById('cpu-pred').innerText =
-    (cpuPredValue === null)
-        ? 'Predicted CPU Usage: --%'
-        : ('Predicted CPU Usage: ' + toPctString(cpuPredValue));
-    document.getElementById('cpu-pred').innerText = (cpuPredValue === null) ? 'Predicted CPU Usage: --%' : ('Predicted CPU Usage: ' + toPctString(cpuPredValue));
-
-    // update predicted dataset: align last predicted value with last label
+    // update predicted dataset
     if (window.cpuChart) {
         const chart = window.cpuChart;
         const predBuf = _ensurePredHistory(chart);
@@ -367,7 +403,7 @@ document.getElementById('cpu-pred').innerText =
 
         if (!chart.data.datasets[1]) {
             chart.data.datasets[1] = {
-                label: 'Predicted CPU %',
+                label: 'Predicted CPU % (10s ahead)',
                 data: aligned,
                 borderColor: 'rgb(0, 170, 255)',
                 borderDash: [8,4],
@@ -399,7 +435,6 @@ document.addEventListener('DOMContentLoaded', function() {
         console.warn('Socket.IO client not found. Real-time updates disabled.');
     }
 
-    // warm-up
     updateUI({});
 });
 </script>

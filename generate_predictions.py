@@ -2,20 +2,7 @@
 """
 generate_predictions.py
 
-Generates prediction CSV using either a trained LSTM + scaler or a fallback predictor.
-
-New: add `--append` flag to append predicted rows to the original input CSV
-(using the same timestamp/cpu/gpu column names).
-
-Usage examples:
-  # produce 50 future steps (2s apart) -> separate file
-  python generate_predictions.py -i system_metrics.csv -o predictions.csv -n 50 -t 2
-
-  # produce 10 steps and append them to the input CSV (in-place)
-  python generate_predictions.py -i system_metrics.csv -n 10 -t 2 --append
-
-  # produce 10 steps, append to input but also write separate file
-  python generate_predictions.py -i system_metrics.csv -o predictions.csv -n 10 -t 2 --append
+Generates predictions for 10 seconds into the future using trained LSTM + scaler or fallback.
 """
 
 import argparse
@@ -26,7 +13,6 @@ import warnings
 import numpy as np
 import pandas as pd
 
-# Optional ML imports
 try:
     from tensorflow.keras.models import load_model
 except Exception:
@@ -39,12 +25,11 @@ except Exception:
 
 from sklearn.preprocessing import MinMaxScaler
 
-# --------- Config defaults ----------
 DEFAULT_MODEL = "lstm_corewatch.h5"
 DEFAULT_SCALER = "scaler_corewatch.pkl"
-SEQ_LEN = 10
+SEQ_LEN = 30  # 60 seconds of history (30 samples × 2 seconds)
+PREDICTION_STEPS = 5  # 5 steps = 10 seconds ahead
 
-# --------- Helpers ----------
 def find_columns(df):
     """Return (ts_col, cpu_col, gpu_col) by trying common names."""
     ts_candidates = ['timestamp', 'time', 'datetime']
@@ -72,17 +57,19 @@ def safe_to_float_list(series):
             out.append(0.0)
     return out
 
-def fallback_predict_series(vals):
-    """Simple short-term predictor used when no ML model exists."""
+def fallback_predict_series(vals, steps_ahead=PREDICTION_STEPS):
+    """
+    Simple predictor with multi-step (10-second) support.
+    """
     if not vals:
         return 0.0
     if len(vals) == 1:
         return float(vals[-1])
     n = len(vals)
-    start = max(0, n - 6)
+    start = max(0, n - 10)
     diffs = [float(vals[i+1]) - float(vals[i]) for i in range(start, n-1)]
     avg_delta = float(np.mean(diffs)) if diffs else 0.0
-    pred = float(vals[-1]) + avg_delta
+    pred = float(vals[-1]) + (avg_delta * steps_ahead)
     pred = max(0.0, min(100.0, pred))
     return pred
 
@@ -93,176 +80,123 @@ def pad_left(seq, length):
         return [0.0]*length
     return [seq[0]] * (length - len(seq)) + list(seq)
 
-# --------- Prediction engine ----------
 class Predictor:
     def __init__(self, seq_len=SEQ_LEN, model_path=None, scaler_path=None):
         self.seq_len = seq_len
         self.model = None
         self.scaler = None
-        self.scaler_min = None
-        self.scaler_max = None
 
-        if model_path and load_model and os.path.exists(model_path):
+        if model_path is None:
+            model_path = DEFAULT_MODEL
+        if os.path.exists(model_path):
             try:
-                self.model = load_model(model_path, compile=False)
-                print(f"Loaded LSTM model from {model_path}")
+                if load_model:
+                    self.model = load_model(model_path, compile=False)
+                    print(f"[INFO] Loaded model from {model_path}")
             except Exception as e:
-                print("Failed to load model:", e)
+                print(f"[WARN] Could not load model: {e}")
                 self.model = None
-        if scaler_path and joblib and os.path.exists(scaler_path):
-            try:
-                self.scaler = joblib.load(scaler_path)
-                print(f"Loaded scaler from {scaler_path}")
-            except Exception as e:
-                print("Failed to load scaler joblib:", e)
-                self.scaler = None
+        else:
+            print(f"[WARN] Model file not found: {model_path}. Will use fallback.")
 
-        # fallback min/max arrays if present (optional)
-        min_path = "scaler_min.npy"
-        max_path = "scaler_max.npy"
-        if self.scaler is None and os.path.exists(min_path) and os.path.exists(max_path):
+        if scaler_path is None:
+            scaler_path = DEFAULT_SCALER
+        if os.path.exists(scaler_path):
             try:
-                self.scaler_min = np.load(min_path)
-                self.scaler_max = np.load(max_path)
-                self.scaler_max = np.where(self.scaler_max == self.scaler_min, self.scaler_min + 1e-6, self.scaler_max)
-                print("Loaded scaler min/max fallback arrays.")
+                if joblib:
+                    self.scaler = joblib.load(scaler_path)
+                    print(f"[INFO] Loaded scaler from {scaler_path}")
             except Exception as e:
-                print("Failed to load scaler min/max:", e)
-                self.scaler_min = None
-                self.scaler_max = None
+                print(f"[WARN] Could not load scaler: {e}")
+                self.scaler = None
+        else:
+            print(f"[WARN] Scaler file not found: {scaler_path}. Will use fallback.")
 
     def predict_once(self, cpu_seq, gpu_seq):
-        """cpu_seq and gpu_seq are lists (most recent last). Return (cpu_pred, gpu_pred)."""
-        try:
-            cpu_seq = [float(x) for x in cpu_seq]
-            gpu_seq = [float(x) for x in gpu_seq]
-        except:
-            cpu_seq = safe_to_float_list(cpu_seq)
-            gpu_seq = safe_to_float_list(gpu_seq)
-
-        if self.model is None:
-            return fallback_predict_series(cpu_seq), fallback_predict_series(gpu_seq)
+        """
+        Predict next CPU/GPU values 10 seconds ahead.
+        """
+        if self.model is None or self.scaler is None:
+            cpu_p = fallback_predict_series(cpu_seq, steps_ahead=PREDICTION_STEPS)
+            gpu_p = fallback_predict_series(gpu_seq, steps_ahead=PREDICTION_STEPS)
+            return cpu_p, gpu_p
 
         xs = pad_left(cpu_seq, self.seq_len)
         ys = pad_left(gpu_seq, self.seq_len)
         arr = np.stack([xs, ys], axis=1).astype(np.float32)
 
-        if self.scaler is not None:
-            try:
-                scaled = self.scaler.transform(arr)
-                X = np.expand_dims(scaled, axis=0)
-                p_scaled = self.model.predict(X, verbose=0)
-                inv = self.scaler.inverse_transform(p_scaled)
-                return float(inv[0,0]), float(inv[0,1])
-            except Exception as e:
-                warnings.warn(f"Model+scaler predict failed: {e}")
-
-        if self.scaler_min is not None and self.scaler_max is not None:
-            try:
-                denom = (self.scaler_max - self.scaler_min)
-                denom = np.where(denom == 0, denom + 1e-6, denom)
-                scaled = (arr - self.scaler_min) / denom
-                X = np.expand_dims(scaled, axis=0)
-                p_scaled = self.model.predict(X, verbose=0)
-                pred = p_scaled[0] * denom + self.scaler_min
-                return float(pred[0]), float(pred[1])
-            except Exception as e:
-                warnings.warn(f"Model+minmax fallback predict failed: {e}")
-
         try:
-            local_scaler = MinMaxScaler()
-            scaled = local_scaler.fit_transform(arr)
+            scaled = self.scaler.transform(arr)
             X = np.expand_dims(scaled, axis=0)
             p_scaled = self.model.predict(X, verbose=0)
-            inv = local_scaler.inverse_transform(p_scaled)
-            return float(inv[0,0]), float(inv[0,1])
+            inv = self.scaler.inverse_transform(p_scaled)
+            cpu_p = float(inv[0, 0])
+            gpu_p = float(inv[0, 1])
+            cpu_p = max(0.0, min(100.0, cpu_p))
+            gpu_p = max(0.0, min(100.0, gpu_p))
+            return cpu_p, gpu_p
         except Exception as e:
-            warnings.warn(f"Local-scaler model predict failed: {e}")
-            return fallback_predict_series(cpu_seq), fallback_predict_series(gpu_seq)
+            print(f"[WARN] Prediction failed: {e}. Using fallback.")
+            cpu_p = fallback_predict_series(cpu_seq, steps_ahead=PREDICTION_STEPS)
+            gpu_p = fallback_predict_series(gpu_seq, steps_ahead=PREDICTION_STEPS)
+            return cpu_p, gpu_p
 
-# --------- CLI & main ----------
-def main():
-    parser = argparse.ArgumentParser(description="Generate prediction CSV using model or fallback.")
-    parser.add_argument("--input", "-i", required=True, help="Input CSV file with historical data")
-    parser.add_argument("--output", "-o", default="predictions.csv", help="Output CSV path (ignored if --append and --no-output)")
-    parser.add_argument("--steps", "-n", type=int, default=10, help="Number of future steps to generate")
-    parser.add_argument("--interval", "-t", type=float, default=2.0, help="Seconds between predicted timestamps")
-    parser.add_argument("--model", default=DEFAULT_MODEL, help="Path to keras model (optional)")
-    parser.add_argument("--scaler", default=DEFAULT_SCALER, help="Path to joblib scaler (optional)")
-    parser.add_argument("--append", action="store_true", help="Append predicted rows to the input CSV (in-place)")
-    parser.add_argument("--no-output", action="store_true", help="When --append is used, skip writing separate output file")
-    args = parser.parse_args()
-
-    if not os.path.exists(args.input):
-        print("Input file not found:", args.input)
-        return
-
-    df = pd.read_csv(args.input)
-    ts_col, cpu_col, gpu_col = find_columns(df)
+def main(args):
+    df_in = pd.read_csv(args.input)
+    ts_col, cpu_col, gpu_col = find_columns(df_in)
 
     if cpu_col is None:
-        print("Could not find CPU column. Make sure CSV has one of: cpu, cpu_usage, cpu_percent")
+        print("[ERROR] No CPU column found in input CSV")
         return
-    if gpu_col is None:
-        print("Could not find GPU column. Make sure CSV has one of: gpu, gpu_usage, gpu_percent")
-        return
-
-    # parse timestamps if possible
-    try:
-        df[ts_col] = pd.to_datetime(df[ts_col])
-    except Exception:
-        df[ts_col] = pd.date_range(end=datetime.now(), periods=len(df), freq=f"{int(args.interval)}S")
-
-    cpu_hist = safe_to_float_list(df[cpu_col].tolist())
-    gpu_hist = safe_to_float_list(df[gpu_col].tolist())
-    last_ts = pd.to_datetime(df[ts_col].iloc[-1])
 
     predictor = Predictor(seq_len=SEQ_LEN, model_path=args.model, scaler_path=args.scaler)
-    method = "model" if predictor.model is not None else "fallback"
 
-    out_rows = []
-    for step in range(args.steps):
+    cpu_hist = safe_to_float_list(df_in[cpu_col]) if cpu_col else []
+    gpu_hist = safe_to_float_list(df_in[gpu_col]) if gpu_col else []
+
+    predictions = []
+    last_ts = None
+    if ts_col:
+        try:
+            last_ts = pd.to_datetime(df_in[ts_col].iloc[-1])
+        except Exception:
+            last_ts = None
+
+    for i in range(args.num_steps):
         cpu_pred, gpu_pred = predictor.predict_once(cpu_hist[-SEQ_LEN:], gpu_hist[-SEQ_LEN:])
-        if cpu_pred is None:
-            cpu_pred = 0.0
-        if gpu_pred is None:
-            gpu_pred = 0.0
-        next_ts = last_ts + timedelta(seconds=args.interval * (step + 1))
-        out_rows.append({
-            'timestamp': next_ts,
-            'cpu_predicted': float(cpu_pred),
-            'gpu_predicted': float(gpu_pred),
-            'method': method
-        })
-        cpu_hist.append(float(cpu_pred))
-        gpu_hist.append(float(gpu_pred))
+        
+        if last_ts:
+            ts_pred = last_ts + timedelta(seconds=args.step_interval * (i + 1))
+        else:
+            ts_pred = None
 
-    out_df = pd.DataFrame(out_rows)
+        pred_row = {'timestamp': ts_pred if ts_pred else None, 'cpu': cpu_pred, 'gpu': gpu_pred}
+        predictions.append(pred_row)
 
-    # ------------- APPEND MODE -------------
+        cpu_hist.append(cpu_pred)
+        gpu_hist.append(gpu_pred)
+
+    df_pred = pd.DataFrame(predictions)
+
+    if args.output:
+        df_pred.to_csv(args.output, index=False)
+        print(f"[OK] Predictions written to {args.output}")
+
     if args.append:
-        # We'll append rows to the original input CSV using the same column names for timestamp/cpu/gpu
-        append_rows = []
-        for r in out_rows:
-            append_rows.append({
-                ts_col: r['timestamp'].isoformat(),
-                cpu_col: r['cpu_predicted'],
-                gpu_col: r['gpu_predicted']
-            })
-        append_df = pd.DataFrame(append_rows)
+        df_combined = pd.concat([df_in, df_pred], ignore_index=True)
+        df_combined.to_csv(args.input, index=False)
+        print(f"[OK] Predictions appended to {args.input}")
 
-        # Write with no header and mode='a'
-        append_df.to_csv(args.input, mode='a', index=False, header=False)
-        print(f"Appended {len(append_df)} predicted rows to {args.input} (columns: {ts_col}, {cpu_col}, {gpu_col})")
+    print(f"[INFO] Generated {args.num_steps} predictions ({args.num_steps * args.step_interval} seconds ahead)")
 
-    # ------------- OUTPUT FILE MODE -------------
-    if not (args.append and args.no_output):
-        # default CSV uses ISO timestamps and prediction columns plus method
-        save_path = args.output
-        out_df_to_save = out_df.copy()
-        out_df_to_save['timestamp'] = out_df_to_save['timestamp'].astype(str)
-        out_df_to_save.to_csv(save_path, index=False)
-        print(f"Wrote {len(out_df_to_save)} predictions to {save_path}  (method={method})")
-
-if __name__ == "__main__":
-    main()
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description="Generate future CPU/GPU predictions")
+    parser.add_argument('-i', '--input', default='data/cpu_history.csv', help='Input CSV file')
+    parser.add_argument('-o', '--output', default=None, help='Output CSV file (optional)')
+    parser.add_argument('-n', '--num_steps', type=int, default=50, help='Number of prediction steps')
+    parser.add_argument('-t', '--step_interval', type=int, default=2, help='Seconds per step')
+    parser.add_argument('--model', default=DEFAULT_MODEL, help='Path to LSTM model')
+    parser.add_argument('--scaler', default=DEFAULT_SCALER, help='Path to scaler')
+    parser.add_argument('--append', action='store_true', help='Append predictions to input CSV')
+    args = parser.parse_args()
+    main(args)

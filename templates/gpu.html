@@ -16,16 +16,16 @@
     <div class="col-md-8">
         <div class="card">
             <div class="card-header">
-                <h5><i class="fas fa-chart-line"></i> GPU Utilization History</h5>
+                <h5><i class="fas fa-chart-line"></i> GPU Utilization History - <span style="color:#ff8800;"><i class="fas fa-line-chart"></i> Orange Dashed Line = 10s Prediction</span></h5>
             </div>
             <div class="card-body">
                 <div class="chart-container" style="height:360px;">
                     <canvas id="gpuChart"></canvas>
                 </div>
 
-                <!-- Predicted GPU Usage -->
+                <!-- Predicted GPU Usage with 10-second clarity -->
                 <div class="mt-3 text-center">
-                    <h5 id="gpu-pred" style="color:#ff8800;">Predicted GPU Usage: --%</h5>
+                    <h5 id="gpu-pred" style="color:#ff8800;">Predicted GPU Usage (10s ahead): --%</h5>
                 </div>
             </div>
         </div>
@@ -97,7 +97,6 @@ function initializeCharts() {
             maintainAspectRatio: false,
             scales: {
                 x: {
-                    // labels are formatted time strings (toLocaleTimeString)
                     type: 'category',
                     title: {
                         display: true,
@@ -132,10 +131,9 @@ function updateGpuData(data) {
     const rawGpuPred = preds.gpu_predicted ?? preds.gpu ?? preds.gpu_prediction ?? null;
     const gpuPredVal = safeNum(rawGpuPred);
 
-    // Display predicted GPU usage
     document.getElementById('gpu-pred').innerText = (gpuPredVal === null)
-        ? 'Predicted GPU Usage: --%'
-        : 'Predicted GPU Usage: ' + pctString(gpuPredVal);
+        ? 'Predicted GPU Usage (10s ahead): --%'
+        : 'Predicted GPU Usage (10s ahead): ' + pctString(gpuPredVal);
 
     // GPU metrics cards
     const metricsContainer = document.getElementById('gpu-metrics');
@@ -146,6 +144,7 @@ function updateGpuData(data) {
             const memUsed = gpu.memory_used ?? 0;
             const memTotal = gpu.memory_total ?? 1;
             const memPct = (memUsed / memTotal) * 100;
+            const temp = gpu.temperature ?? 0;
             html += `
                 <div class="col-md-3 mb-3">
                     <div class="card metric-card">
@@ -169,7 +168,7 @@ function updateGpuData(data) {
                     <div class="card metric-card">
                         <div class="card-body text-center">
                             <i class="fas fa-thermometer-half fa-2x mb-2"></i>
-                            <div class="metric-value">${gpu.temperature.toFixed(1)}°C</div>
+                            <div class="metric-value">${temp.toFixed(1)}°C</div>
                             <div class="metric-label">GPU ${gpu.id} Temp</div>
                         </div>
                     </div>
@@ -255,7 +254,6 @@ function updateGpuData(data) {
             });
         }
 
-        // Add predicted GPU dashed line
         if (gpuPredVal !== null) {
             let val = gpuPredVal;
             if (val >= 0 && val <= 1) val *= 100;
@@ -264,9 +262,8 @@ function updateGpuData(data) {
         }
         const alignedPred = Array(labels.length - predHistory.length).fill(null).concat(predHistory);
 
-        // push predicted dataset last so legend ordering remains clear
         gpuChart.data.datasets.push({
-            label: 'Predicted GPU %',
+            label: 'Predicted GPU % (10s ahead)',
             data: alignedPred,
             borderColor: 'rgb(255, 140, 0)',
             borderDash: [6, 4],
